@@ -2,19 +2,23 @@
 
 Permanent memory for AI agents. A one-page prompt, a script, plug and play.
 
-This fork (`feat/sharp-memory`) adds these to
+This fork adds these to
 [VictorTaelin/OptMem](https://github.com/VictorTaelin/OptMem), with the same
 v2 log format: pinned memories that never blur, per-project modules, ranked
 keyword search, and hot/warm/cold tiers in wake. See
 [Pins, modules, ranked search](#pins-modules-ranked-search),
 [Hot, warm, cold](#hot-warm-cold) and [Log format v2](#log-format-v2).
 
+This branch (`feat/llm-wiki`, built on `feat/sharp-memory`) also adds a
+[code wiki](#code-wiki): per-repo pages an agent looks code up in, which go
+stale only when a class, function, method or variable signature changes.
+
 ![how OptMem works](anim/optmem.gif)
 
 ## Install
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/suraj-nova/OptMem/feat/sharp-memory/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/suraj-nova/OptMem/feat/llm-wiki/install.sh | sh
 ```
 
 It prints a `## Memory` block. Paste that at the top of your agent's
@@ -267,3 +271,25 @@ memo wiki refresh                  # fetch, then rebuild the stale pages
 `refresh` runs each page's `build` and replaces only the text between
 `<!-- memo:build -->` and `<!-- /memo:build -->` in the page. Pages without a
 build command are reported, so you can update them by hand and then `mark`.
+
+An example `sources.json`:
+
+```json
+{
+  "api": {"repo": "~/code/api", "branch": "develop", "build": "sh ~/.optmem/wiki/build/api.sh"},
+  "web": {"repo": "~/code/web", "branch": "develop", "paths": ["src/"]}
+}
+```
+
+What counts as a signature: a class with its bases and decorators; a function
+or method with its parameters, return type and decorators; a module or class
+variable's name; and, in TypeScript, every field of an `interface`, `enum` or
+object `type`. Tests, migrations, comments and anything inside a body do not
+count. Reading only from `origin/<branch>` means no checkout and no build.
+
+Why: a lookup like "which file handles POST /farms" costs about 250 tokens from
+a page, against 3,000 to 8,000 tokens of searching the code.
+
+Known limits: JS and TS are read line by line, not parsed, so a return type
+that wraps after the closing `)` keeps only its first line. A C++ struct
+declared inside a function body can mark a page stale.
