@@ -38,6 +38,10 @@ The tool lands at `~/.optmem/memo`; put `~/.optmem` on `PATH` to type `memo`.
 | `memo zoom <lo>-<hi>` | open a tree node into its two halves |
 | `memo forget <lo>-<hi>` | drop a bad summary; the next nap rebuilds it |
 | `memo migrate <dir>` | copy a v1 memory into `<dir>` in the v2 format |
+| `memo wiki` | list the code wiki pages, fresh or stale |
+| `memo wiki <page> <words>` | lines of one wiki page that hold all the words |
+| `memo wiki refresh [page]` | rebuild stale wiki pages (see [Code wiki](#code-wiki)) |
+| `memo wiki mark <page> [commit]` | record a wiki page as current |
 
 Merges arrive one at a time, in the output of `note`. Nothing ever runs in the
 background.
@@ -47,12 +51,17 @@ background.
 ```
 ~/.optmem/
   memo          the tool: one file of Python 3, standard library only
+                (the wiki also needs git, a shell and optionally Universal Ctags)
   memory/
     LOG.txt     every memory, one per line, append-only, never edited
     TREE/       the summaries: a cache, rebuildable from the log alone
     index.db    SQLite cache of the log for pins, modules and search
     heat.db     which memories were looked up lately, for the warm tier
     config      the sizes, written by `memo config`
+  wiki/
+    sources.json  per page: repo, branch, optional paths and build
+    state.json    per page: signature hashes as of the last build
+    <page>.md     the pages, read only by `memo wiki`
 ```
 
 ```sh
@@ -229,3 +238,32 @@ mv ~/.optmem/memory ~/.optmem/memory-v1 && mv ~/.optmem/memory-v2 ~/.optmem/memo
 
 `migrate` only reads the v1 store, so it stays a backup until you delete it.
 `TREE/`, `config` and `heat.db` are copied as they are: ids do not change.
+
+## Code wiki
+
+Markdown pages that map a repo's code, for agents to look things up in. Only
+`memo wiki` reads them: `wake` never does, so they cost nothing per session.
+The wiki lives in `~/.optmem/wiki`, or in `$WIKI_DIR` if set.
+
+- `sources.json` says where each page comes from: `repo` (a path), `branch`,
+  optional `paths` (folders to include) and `build` (a shell command whose
+  output fills the page). A page with no entry is hand-written and never
+  refreshed.
+- `state.json` keeps, per page, a hash of each source file's signatures as of
+  the last build.
+- A page goes stale only when a signature changes. Python is read with `ast`;
+  JS and TS by brace counting, including interface and type fields; other
+  languages by Universal Ctags when installed (`brew install universal-ctags`),
+  else any edit to such a file counts. Edits inside a body never do.
+
+```sh
+memo wiki                          # every page: fresh, stale, or no baseline
+memo wiki api routes login         # lines of the api page that hold all three words
+memo wiki mark api                 # the api page matches the branch tip
+memo wiki mark api 1a2b3c4         # ... or the commit it was built from
+memo wiki refresh                  # fetch, then rebuild the stale pages
+```
+
+`refresh` runs each page's `build` and replaces only the text between
+`<!-- memo:build -->` and `<!-- /memo:build -->` in the page. Pages without a
+build command are reported, so you can update them by hand and then `mark`.

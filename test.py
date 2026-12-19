@@ -7,6 +7,7 @@ Uses a fake compressor (join + truncate) so the run is deterministic and free.
 import contextlib
 import datetime
 import io
+import json
 import os
 import re
 import shutil
@@ -713,6 +714,12 @@ for a, b, what in [("def f(self, a)", "def f(self, a, b)", "a parameter"),
                    ("n: int", "n: str", "a class variable"),
                    ("def g(): pass\n", "", "a removed function")]:
     check(sig(base) != sig(base.replace(a, b)), "%s change was not seen" % what)
+guarded = "try:\n    import x\nexcept ImportError:\n    def f(a): pass\nif TYPE_CHECKING:\n    def g(a): pass\n"
+check(sig(guarded) != sig(guarded.replace("def f(a)", "def f(a, b)")), "a def under except ImportError was not seen")
+check(sig(guarded) != sig(guarded.replace("def g(a)", "def g(a, b)")), "a def under if TYPE_CHECKING was not seen")
+check(sig("def (") != sig("def (("), "two unparsable files got the same signature")
+pyg = base + 'if __name__ == "__main__":\n    v = 1\n'
+check(sig(pyg) == sig(pyg.replace("v = 1", "w = 1")), "a variable under the __main__ guard changed the signature")
 js = "export const a = (x) => x\nexport function b(y) {\n  if (y) { return 1 }\n}\nclass K {\n  m(z) { return z }\n}\n"
 check(cli.js_signatures(js) == cli.js_signatures(js.replace("return 1", "return 2")), "a JS body edit counted")
 check(cli.js_signatures(js) != cli.js_signatures(js.replace("b(y)", "b(y, w)")), "a JS parameter change was missed")
@@ -721,9 +728,104 @@ imp = "import {\n  a,\n  type B,\n} from ./x;\nexport { c } from ./y;\nconst L =
 comp = "export function Page() {\n  const x = useQuery(q(id));\n  toggle(a, b);\n  return <div>{'{'}</div>;\n}\nexport const Y = 1;\n"
 check(cli.js_signatures(comp) == ["export function Page()", "export const Y"],
       "body locals or calls read as signatures: %s" % cli.js_signatures(comp))
-check(cli.js_signatures(js) == ["export const a", "export function b(y)", "class K", "m(z)"],
+check(cli.js_signatures(js) == ["export const a = (x)", "export function b(y)", "class K", "m(z)"],
       "top-level or class method missed: %s" % cli.js_signatures(js))
 check(cli.js_signatures(imp) == ["const L"], "imports or inline arrows read as signatures: %s" % cli.js_signatures(imp))
+arrow = "export const H: FC<P> = ({a}: P) =>\n  <div>{a}</div>;\n"
+check(cli.js_signatures(arrow) == ["export const H: FC<P> = ({a}: P)"],
+      "arrow parameters were cut: %s" % cli.js_signatures(arrow))
+check(cli.js_signatures("import './a.css'\nexport function f(x) {\n}\n") == ["export function f(x)"],
+      "a side-effect import swallowed the next lines")
+check(cli.js_signatures("import x from 'y'\nexport function f(x) {\n}\n") == ["export function f(x)"],
+      "a one-line import swallowed the next lines")
+check(cli.js_signatures("class G {\n  m<T>(x: T) {\n  }\n}\n") == ["class G", "m<T>(x: T)"],
+      "a generic method was missed: %s" % cli.js_signatures("class G {\n  m<T>(x: T) {\n  }\n}\n"))
+check(cli.js_signatures("class P {\n  #p() {\n  }\n}\n") == ["class P", "#p()"],
+      "a private method was missed: %s" % cli.js_signatures("class P {\n  #p() {\n  }\n}\n"))
+check(cli.js_signatures("class H {\n  h = (e) => {\n  }\n}\n") == ["class H", "h = (e)"],
+      "a class-field arrow was missed: %s" % cli.js_signatures("class H {\n  h = (e) => {\n  }\n}\n"))
+check(cli.js_signatures("export default class {\n  m() {\n  }\n}\n") == ["export default class", "m()"],
+      "an anonymous default class was missed: %s" % cli.js_signatures("export default class {\n  m() {\n  }\n}\n"))
+check(cli.js_signatures("class N\n{\n  m() {\n  }\n}\n") == ["class N", "m()"],
+      "a class with its brace on the next line was missed: %s" % cli.js_signatures("class N\n{\n  m() {\n  }\n}\n"))
+iface = "interface P { a: string }\n"
+check(cli.js_signatures(iface) != cli.js_signatures(iface.replace("a: string", "a: number")),
+      "an interface field change was missed")
+alias = "type T = A | B\n"
+check(cli.js_signatures(alias) != cli.js_signatures(alias.replace("A | B", "A | C")),
+      "a single-line type alias change was missed")
+union = "type U =\n  | A\n  | B;\n"
+check(cli.js_signatures(union) != cli.js_signatures(union.replace("| B;", "| C;")),
+      "a multi-line type alias change was missed")
+inner = "export function f() {\n  interface L {\n    a: string\n  }\n}\n"
+check(cli.js_signatures(inner) == cli.js_signatures(inner.replace("a: string", "a: number")),
+      "an interface inside a function body changed the signature")
+
+wrap = "export const f = (\n  a: number,\n  b: string,\n) => a;\n"
+check(cli.js_signatures(wrap) != cli.js_signatures(wrap.replace("b: string", "b: boolean")),
+      "a wrapped parameter change was missed")
+wrapbody = "export const f = (\n  a: number,\n  b: string,\n) => {\n  return a;\n}\n"
+check(cli.js_signatures(wrapbody) == cli.js_signatures(wrapbody.replace("return a;", "return a;\n  log(a);")),
+      "a body line under a wrapped signature changed it")
+check(cli.js_signatures("export function f(\n  a: number,\n) {\n}\n") !=
+      cli.js_signatures("export function f(\n  a: string,\n) {\n}\n"), "a wrapped function parameter change was missed")
+check("export function g(a)" in cli.js_signatures("const re = /\\(/;\n\nexport function g(a) {\n}\n"),
+      "an unbalanced paren in a regex literal swallowed the rest of the file")
+check(cli.js_signatures("class W {\n  constructor(\n    a: number,\n  ) {\n  }\n}\n") !=
+      cli.js_signatures("class W {\n  constructor(\n    a: string,\n  ) {\n  }\n}\n"),
+      "a wrapped constructor parameter change was missed")
+check(cli.js_signatures("const cfg = { onClick: () => 1 }\n") == ["const cfg"],
+      "an arrow inside an object literal cut the line: %s" % cli.js_signatures("const cfg = { onClick: () => 1 }\n"))
+check(cli.js_signatures("export const ids = list.map(x => x)\n") == ["export const ids"],
+      "an inline arrow in a call cut the line: %s" % cli.js_signatures("export const ids = list.map(x => x)\n"))
+check(cli.js_signatures("const f: (a: A) => B = g\n") == ["const f: (a: A) => B"],
+      "a function type annotation cut the line: %s" % cli.js_signatures("const f: (a: A) => B = g\n"))
+check(cli.js_signatures("type T = A | B\n\nfoo({ a: 1 })\n/** doc */\n") == ["type T = A | B"],
+      "a statement after a blank line was read into a type alias")
+check(cli.js_signatures("type T = A | B\nfoo({ a: 1 })\n") == ["type T = A | B"],
+      "a statement with no blank line was read into a type alias")
+doc = "interface P {\n  /** the a */\n  a: string\n  // old note\n}\n"
+check(cli.js_signatures(doc) == cli.js_signatures(doc.replace("the a", "the b").replace("old note", "new note")),
+      "a comment inside an interface changed the signature")
+mdoc = "interface P {\n  /*\n   * doc\n   */\n  a: string\n}\n"
+check(cli.js_signatures(mdoc) == cli.js_signatures(mdoc.replace("doc", "docs")),
+      "a multi-line comment inside an interface changed the signature")
+check(cli.js_signatures("class A {\n  abstract m(x: number): void;\n}\n") == ["class A", "abstract m(x: number): void;"],
+      "an abstract method was missed: %s" % cli.js_signatures("class A {\n  abstract m(x: number): void;\n}\n"))
+
+rs = {"a.rs": "pub struct F { pub id: u32 }\nimpl F { pub fn new(id: u32) -> Self { F { id } } }\n"}
+saved = list(cli._ctags)
+cli._ctags[:] = [None]
+check(cli.ctags_signatures(rs) != cli.ctags_signatures({"a.rs": rs["a.rs"] + "\n"}),
+      "without ctags a file edit was not counted")
+cli._ctags[:] = saved
+if cli.wiki_ctags():
+    body = {"a.rs": rs["a.rs"].replace("F { id }", "F { id: id + 0 }")}
+    param = {"a.rs": rs["a.rs"].replace("new(id: u32)", "new(id: u64)")}
+    check(cli.ctags_signatures(rs) == cli.ctags_signatures(body), "ctags counted a Rust body edit")
+    check(cli.ctags_signatures(rs) != cli.ctags_signatures(param), "ctags missed a Rust parameter change")
+    cpp = {"b.cpp": "namespace a {\nclass K {\n  void s(bool f) const;\n};\nint t(int x) { int l = 1; return x; }\n}\n"}
+    check(len(cli.ctags_signatures(cpp)["b.cpp"]) == 4 and
+          not any(" l" in x for x in cli.ctags_signatures(cpp)["b.cpp"]),
+          "ctags C++ signatures wrong: %s" % cli.ctags_signatures(cpp))
+    kt = "package p\nclass A {\n  companion object { const val K = 1 }\n  val prop: String = \"a\"\n  fun f(a: Int) { val loc = 1 }\n}\n"
+    kts = cli.ctags_signatures({"a.kt": kt})["a.kt"]
+    check(cli.ctags_signatures({"a.kt": kt}) == cli.ctags_signatures(
+          {"a.kt": kt.replace("val loc = 1 }", "val loc = 1; Thread { }.start() }")}),
+          "a lambda inside a body changed the signature hash")
+    check(cli.ctags_signatures({"a.kt": kt}) == cli.ctags_signatures(
+          {"a.kt": kt.replace("val loc = 1 }", "val loc = 1; val loc2 = 2 }")}),
+          "a local variable changed the signature hash")
+    check(any(" K " in x for x in kts) and any(" prop " in x for x in kts)
+          and any("fun f(a: Int)" in x for x in kts), "kotlin entries missing: %s" % kts)
+    check(cli.ctags_signatures({"a.kt": kt}) != cli.ctags_signatures(
+          {"a.kt": kt.replace("f(a: Int)", "f(a: Int, b: Int)")}),
+          "a Kotlin parameter change was missed")
+    check(cli.ctags_signatures({"a.swift": "class C {}\n"})["a.swift"] != [] and
+          cli.ctags_signatures({"a.swift": "class C {}\n"}) != cli.ctags_signatures({"a.swift": "class C { }\n"}),
+          "a file ctags cannot read was not counted whole")
+else:
+    print("note: Universal Ctags not installed, its checks skipped")
 
 d8 = tempfile.mkdtemp()
 repo, wdir = os.path.join(d8, "repo"), os.path.join(d8, "wiki")
@@ -744,10 +846,9 @@ def commit(path, text):
 subprocess.run(["git", "init", "-q", repo], check=True)
 commit("app/views.py", base)
 commit("app/tests/test_x.py", "def test_a(): pass\n")
-import json as _json
 with open(os.path.join(wdir, "sources.json"), "w") as f:
-    _json.dump({"app": {"repo": repo, "branch": "main",
-                        "build": "printf '| x | built |'"}}, f)
+    json.dump({"app": {"repo": repo, "branch": "main",
+                       "build": "printf '| x | built |'"}}, f)
 with open(os.path.join(wdir, "app.md"), "w") as f:
     f.write("# app\nhand text\n%s\nold map\n%s\ntail\n" % (cli.BUILD_START, cli.BUILD_END))
 
@@ -775,11 +876,28 @@ check("fresh" in wiki().stdout, "the page was still stale after a rebuild")
 check(wiki("app", "BUILT").stdout.strip() == "| x | built |", "lookup did not return the matching line")
 check(wiki("app", "nothing-here").stdout.strip() == "No match.", "lookup of a missing word")
 check(not os.path.exists(os.path.join(d8, "none")), "wiki created a memory store")
+commit("app/café.py", "def h(): pass\n")
+check("2 files" in wiki("mark", "app").stdout, "a non-ASCII path was not counted: " + wiki().stdout)
+commit("app/café.py", "def h(x): pass\n")
+check("stale: 1 file changed" in wiki().stdout, "a signature change in a non-ASCII path was missed")
+with open(os.path.join(wdir, "lib.md"), "w") as f:
+    f.write("# lib\n")
 with open(os.path.join(wdir, "sources.json"), "w") as f:
-    _json.dump({"app": {"repo": repo, "branch": "nope"}}, f)
+    json.dump({"app": {"repo": repo, "branch": "main", "build": "printf '| x | built |'"},
+                "lib": {"repo": repo, "branch": "main"}}, f)
+r = wiki("refresh", "lib")
+check("no baseline" in r.stdout and "files changed" not in r.stdout,
+      "an unmarked page without a build command was not reported as no baseline: " + r.stdout + r.stderr)
+with open(os.path.join(wdir, "sources.json"), "w") as f:
+    json.dump({"app": {"repo": repo, "branch": "nope"}}, f)
 r = wiki()
 check(r.returncode == 1 and "git ls-tree failed" in r.stderr and "Traceback" not in r.stderr,
       "a missing branch was not a clean error: " + r.stderr[-200:])
+with open(os.path.join(wdir, "state.json"), "w") as f:
+    f.write("{")
+r = wiki()
+check(r.returncode == 1 and "Traceback" not in r.stderr and "state.json" in r.stderr,
+      "a corrupt state.json was not a clean error: " + r.stderr[-200:])
 shutil.rmtree(d8)
 
 shutil.rmtree(d2)

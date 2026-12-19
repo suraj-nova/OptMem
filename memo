@@ -1145,20 +1145,44 @@ def cmd_migrate(d, args):
 # The wiki is a folder of Markdown pages, one per repo, apart from the
 # memories: wake never reads it. sources.json says where each page's repo
 # lives; state.json keeps, per page, a hash of every source file's
-# signatures (classes, functions, methods, module and class variables) as
-# they stood when the page was last built. A page is stale only when a
-# signature was added, changed or removed: edits inside a body do not count.
+# signatures (classes, functions, methods, variables, and the fields of
+# interfaces and types) as they stood when the page was last built. Python is
+# read with ast, JS and TS by brace counting, other languages by Universal
+# Ctags if installed (else a whole-file hash, so any edit to such a file
+# counts). A page is stale only when a signature was added, changed or
+# removed: edits inside a body do not count.
 
 WIKI_SKIP = re.compile(r"(^|/)(tests?|migrations|node_modules|dist|build)/|"
                        r"(^|/)test_[^/]*\.py$|\.(test|spec)\.[jt]sx?$|\.d\.ts$")
-WIKI_EXT = (".py", ".ts", ".tsx", ".js", ".jsx")
+WIKI_EXT = (".py", ".ts", ".tsx", ".js", ".jsx")  # read by memo itself
+# Read by Universal Ctags when it is installed, else hashed whole.
+WIKI_CTAGS_EXT = (".rs", ".c", ".h", ".cc", ".cpp", ".cxx", ".hh", ".hpp", ".hxx", ".go",
+                  ".java", ".kt", ".kts", ".swift", ".rb", ".cs", ".php", ".scala",
+                  ".m", ".mm", ".lua", ".dart", ".ex", ".exs", ".zig")
 BUILD_START, BUILD_END = "<!-- memo:build -->", "<!-- /memo:build -->"
 JS_DECL = re.compile(
     r"^\s*(?:export\s+)?(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?"
-    r"(?:function\*?|class|interface|type|enum|const|let|var)\s+[\w$]+")
+    r"(?:(?:function\*?|interface|type|enum|const|let|var)\s+[\w$]+|class\b)")
+JS_CONST = re.compile(r"^\s*(?:export\s+)?(?:default\s+)?(?:declare\s+)?(?:const|let|var)\s")
+JS_CLASS = re.compile(r"\bclass\b")
+# Interfaces and enums, and object-literal type aliases: their body is the signature.
+JS_BODY = re.compile(
+    r"^\s*(?:export\s+)?(?:default\s+)?(?:declare\s+)?(?:const\s+)?(?:interface|enum)\s+[\w$]+"
+    r"|^\s*(?:export\s+)?(?:declare\s+)?type\s+[\w$]+[^=]*=\s*\{")
+JS_ALIAS = re.compile(r"^\s*(?:export\s+)?(?:declare\s+)?type\s+[\w$]+")
+JS_STARTS = re.compile(r"^\s*(?:import|export)\b|" + JS_DECL.pattern)
 JS_METHOD = re.compile(
-    r"^\s+(?:(?:public|private|protected|static|readonly|async|get|set)\s+)*"
-    r"(?!(?:if|for|while|switch|catch|return|function|new|await)\b)[\w$]+\s*\(")
+    r"^\s+(?:(?:public|private|protected|static|readonly|async|get|set|override|abstract)\s+)*"
+    r"(?!(?:if|for|while|switch|catch|return|function|new|await)\b)#?[\w$]+\s*(?:<[^(]*>)?\s*\(")
+JS_FIELD = re.compile(
+    r"^\s+(?:(?:public|private|protected|static|readonly|override)\s+)*#?[\w$]+\s*(?::[^=]*)?"
+    r"=\s*(?:async\s*)?(?:\(|[\w$]+\s*=>)")
+JS_STR = re.compile(r"'(?:\\.|[^'\\\n])*'|\"(?:\\.|[^\"\\\n])*\"|`(?:\\.|[^`\\\n])*`")
+# Comments and strings, for js_strip. A block comment may span lines.
+JS_KEEP = re.compile(r"('(?:\\.|[^'\\\n])*'|\"(?:\\.|[^\"\\\n])*\"|`(?:\\.|[^`\\\n])*`)|/\*[\s\S]*?\*/|//[^\n]*")
+JS_ARROW = re.compile(r"[^=]*=\s*(?:async\s*)?(?:\(|<|[\w$]+\s*=>)")
+# A type alias goes on past a line that starts with one of these, else it ends.
+ALIAS_OPEN = " \t|&)]}>="
 
 
 def wiki_dir():
@@ -1171,16 +1195,24 @@ def wiki_json(name, default):
     if not os.path.exists(p):
         return default
     with open(p, encoding="utf-8") as f:
-        return json.load(f)
+        try:
+            return json.load(f)
+        except ValueError as e:
+            die("%s is not valid JSON (%s). Fix it or delete it." % (pretty(p), e))
+
+
+MAIN_GUARD = ("__name__ == '__main__'", "'__main__' == __name__")  # ast.unparse forms
 
 
 def py_signatures(src):
-    """One line per class, function, method and module or class variable."""
+    """One line per class, function, method and module or class variable.
+    Defs inside if and try blocks count too. A file that does not parse
+    counts whole."""
     import ast
     try:
         tree = ast.parse(src)
     except (SyntaxError, ValueError):
-        return ["unparsable"]
+        return ["file " + src]
     out = []
 
     def deco(n):
@@ -1199,34 +1231,190 @@ def py_signatures(src):
                 out.extend("var %s%s" % (scope, ast.unparse(t)) for t in n.targets)
             elif isinstance(n, ast.AnnAssign):
                 out.append("var %s%s: %s" % (scope, ast.unparse(n.target), ast.unparse(n.annotation)))
+            elif isinstance(n, ast.If) and ast.unparse(n.test) in MAIN_GUARD:
+                continue  # the script part of a module is not its interface
+            elif isinstance(n, (ast.If, ast.Try, getattr(ast, "TryStar", ast.Try))):
+                parts = [n.body, n.orelse, getattr(n, "finalbody", [])]
+                parts += [h.body for h in getattr(n, "handlers", [])]
+                walk([s for part in parts for s in part], scope)
     walk(tree.body, "")
     return out
 
 
+def js_strip(text):
+    """The text with comments removed and strings kept. Newlines stay, so the
+    line count does not change."""
+    return JS_KEEP.sub(lambda m: m.group(1) or re.sub(r"[^\n]", " ", m.group(0)), text)
+
+
+def js_text(line):
+    """The line with comments removed and whitespace collapsed. Strings stay."""
+    return " ".join(js_strip(line).split())
+
+
+def js_cut(masked, arrow):
+    """Where a signature ends, in a line with its strings masked. An arrow ends
+    at its arrow outside parentheses; otherwise at the first brace or
+    assignment outside parentheses. None when an arrow is wanted but absent."""
+    depth = 0
+    for i, ch in enumerate(masked):
+        if ch in "([":
+            depth += 1
+        elif ch in ")]":
+            depth -= 1
+        elif depth == 0 and arrow and masked.startswith("=>", i):
+            return i
+        elif depth == 0 and not arrow and (ch == "{" or (
+                ch == "=" and masked[i - 1:i] not in ("=", "!") and masked[i + 1:i + 2] not in ("=", ">"))):
+            return i
+    return None if arrow else len(masked)
+
+
+def js_head(line, arrow_ok):
+    """The part of a declaration line that is its signature. A const, let or
+    var keeps its parameters only when it is an arrow; anything else is cut
+    at its brace or assignment."""
+    masked = JS_STR.sub(lambda m: "_" * len(m.group(0)), line)
+    cut = js_cut(masked, True) if arrow_ok and JS_ARROW.match(masked) else None
+    if cut is None:
+        cut = js_cut(masked, False)
+    return " ".join(line[:cut].split())
+
+
 def js_signatures(src):
-    """Top-level declarations and class methods, found by counting braces."""
-    # ponytail: line regexes plus brace counting, not a parser; strings and
-    # comments are stripped per line, so a multi-line template literal holding
+    """Top-level declarations, type members and class members, found by
+    counting braces."""
+    # ponytail: line regexes plus brace counting, not a parser; comments and
+    # strings are stripped per line, so a multi-line template literal holding
     # braces can throw the count off. Swap in a TS parser if that bites.
-    out, importing, depth, classes = [], False, 0, []
-    for line in src.splitlines():
-        if importing or re.match(r"\s*(import|export)\s.*\bfrom\b|\s*import\s", line):
-            importing = not re.search(r"\bfrom\s|;\s*$", line)  # imports define nothing
+    raw, lines = src.split("\n"), js_strip(src).split("\n")
+    out, importing, depth, classes, pending, mode, i = [], False, 0, [], False, None, 0
+
+    def keep(text):
+        if text:
+            out.append(text)
+
+    while i < len(lines):
+        line, blank = lines[i], not raw[i].strip()
+        i += 1
+        if importing:
+            importing = "}" not in line
             continue
-        code = re.sub(r"//.*|'(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\"|`(?:\\.|[^`\\])*`", "", line)
+        if re.match(r"\s*(import|export)\s.*\bfrom\b|\s*import\s", line):
+            importing = "{" in line and "}" not in line  # imports define nothing
+            continue
+        code = JS_STR.sub("", line)
+        opens, closes = code.count("{"), code.count("}")
+        if mode == "alias" and (JS_STARTS.match(line) or blank or line[:1] not in ALIAS_OPEN):
+            mode = None  # a blank line or a new statement ends a type alias
+        if mode == "body":  # every line of an interface, enum or object type
+            keep(js_text(line))
+            depth = max(depth + opens - closes, 0)
+            if not depth:
+                mode = None
+            continue
+        if mode == "alias":  # the rest of a multi-line type alias
+            keep(js_text(line))
+            if code.rstrip().endswith(";"):
+                mode = None
+            continue
+        if depth == 0 and JS_BODY.match(line):
+            keep(js_text(line))
+            depth = max(opens - closes, 0)
+            mode = "body" if depth else None
+            continue
+        if depth == 0 and JS_ALIAS.match(line):
+            keep(js_text(line))
+            mode = None if code.rstrip().endswith(";") else "alias"
+            continue
         top = depth == 0 and JS_DECL.match(line)
+        field = classes and depth == classes[-1] and JS_FIELD.match(line)
         method = classes and depth == classes[-1] and JS_METHOD.match(line)
-        if top or method:
-            sig = " ".join(re.split(r"\{|=>|=(?!=)", line, maxsplit=1)[0].split())
+        if top or field or method:
+            if code.count("(") > code.count(")"):  # a parameter list wrapped over lines
+                # a blank line or 30 lines ends the list, so an unbalanced regex paren cannot swallow the file
+                joined = 0
+                while i < len(lines) and raw[i].strip() and joined < 30 and code.count("(") > code.count(")"):
+                    line += " " + lines[i]
+                    code += " " + JS_STR.sub("", lines[i])
+                    i += 1
+                    joined += 1
+                opens, closes = code.count("{"), code.count("}")
+            sig = js_head(line, bool(field or JS_CONST.match(line)))
             if not re.match(r"(async\s*)?\(", sig):  # an inline arrow, not a method
                 out.append(sig)
-        opens, closes = code.count("{"), code.count("}")
-        if depth == 0 and re.search(r"\bclass\s+[\w$]+", code) and opens > closes:
+        if depth == 0 and JS_CLASS.search(code):
+            if opens > closes:
+                classes.append(1)
+            else:
+                pending = True  # the brace may come on a later line
+        elif pending and depth == 0 and opens > closes:
             classes.append(1)
+            pending = False
         depth = max(depth + opens - closes, 0)
         while classes and depth < classes[-1]:
             classes.pop()
     return out
+
+
+_ctags = []
+
+
+def wiki_ctags():
+    """Path of Universal Ctags, or None. The ctags that ships with macOS and
+    BSD is a different, older tool that cannot report signatures."""
+    import shutil
+    import subprocess
+    if not _ctags:
+        found = None
+        for c in (shutil.which("ctags"), "/opt/homebrew/bin/ctags", "/usr/local/bin/ctags"):
+            if c and os.path.exists(c):
+                try:
+                    v = subprocess.run([c, "--version"], capture_output=True, text=True).stdout
+                except OSError:
+                    continue
+                if v.startswith("Universal Ctags"):
+                    found = c
+                    break
+        _ctags.append(found)
+    return _ctags[0]
+
+
+def ctags_signatures(texts):
+    """Signatures for the files memo cannot read itself, keyed by path. Each
+    file gets a list of signature lines. Without ctags, its whole text counts.
+    One ctags run over a temporary copy of the files."""
+    import json
+    import shutil
+    import subprocess
+    import tempfile
+    ctags = wiki_ctags()
+    if not ctags or not texts:
+        return {p: ["file " + t] for p, t in texts.items()}
+    tmp = tempfile.mkdtemp()
+    try:
+        for p, t in texts.items():
+            os.makedirs(os.path.dirname(os.path.join(tmp, p)), exist_ok=True)
+            with open(os.path.join(tmp, p), "w", encoding="utf-8") as f:
+                f.write(t)
+        run = subprocess.run([ctags, "-R", "--output-format=json", "--fields=+nSKZt",
+                              "--extras=-f", "--kinds-C++=+p", "--kinds-C=+p", "-f", "-", "."],
+                             cwd=tmp, capture_output=True, text=True)
+    finally:
+        shutil.rmtree(tmp)
+    out = {p: [] for p in texts}
+    for line in run.stdout.splitlines():
+        try:
+            t = json.loads(line)
+        except ValueError:
+            continue
+        p = t.get("path", "")
+        if p in out and t.get("name") != "<lambda>" and t.get("scopeKind") not in ("method", "function"):
+            # ponytail: only the first line of a multi-line parameter list is seen.
+            sig = t.get("signature") or re.split(r"\{|=(?!=)", t.get("pattern", "/^$/")[2:-2], maxsplit=1)[0].strip()
+            out[p].append(" ".join(x for x in (t.get("kind", ""), t.get("scope", ""), t.get("name", ""),
+                                               sig, t.get("typeref", "")) if x))
+    return {p: sorted(v) or ["file " + texts[p]] for p, v in out.items()}
 
 
 def wiki_hashes(src, ref=None):
@@ -1242,19 +1430,24 @@ def wiki_hashes(src, ref=None):
             die("wiki: git %s failed in %s: %s" % (a[0], pretty(repo),
                                                    r.stderr.decode(errors="replace").strip()))
         return r.stdout
-    paths = [p for p in git("ls-tree", "-r", "--name-only", ref).decode().splitlines()
-             if p.endswith(WIKI_EXT) and not WIKI_SKIP.search(p)
+    paths = [p for p in git("ls-tree", "-r", "-z", "--name-only", ref).decode().split("\0")
+             if p and p.endswith(WIKI_EXT + WIKI_CTAGS_EXT) and not WIKI_SKIP.search(p)
              and p.startswith(tuple(src.get("paths") or [""]))]
     blobs = git("cat-file", "--batch", input="".join("%s:%s\n" % (ref, p) for p in paths).encode())
-    out, i = {}, 0
+    sigs, other, i = {}, {}, 0
     for p in paths:
         head_end = blobs.index(b"\n", i)
         n = int(blobs[i:head_end].split()[2])
         text = blobs[head_end + 1:head_end + 1 + n].decode("utf-8", "replace")
         i = head_end + 2 + n
-        sigs = py_signatures(text) if p.endswith(".py") else js_signatures(text)
-        out[p] = hashlib.sha1("\n".join(sigs).encode()).hexdigest()[:12]
-    return out
+        if p.endswith(".py"):
+            sigs[p] = py_signatures(text)
+        elif p.endswith(WIKI_EXT):
+            sigs[p] = js_signatures(text)
+        else:
+            other[p] = text
+    sigs.update(ctags_signatures(other))
+    return {p: hashlib.sha1("\n".join(v).encode()).hexdigest()[:12] for p, v in sigs.items()}
 
 
 def wiki_diff(old, new):
@@ -1271,8 +1464,8 @@ def wiki_fetch(src):
 
 
 def cmd_wiki(args):
-    """wiki: list pages; wiki <page> <words>: matching lines;
-    wiki refresh [page]: rebuild stale pages; wiki mark <page> [commit]: page is current."""
+    """List the pages with their status. Look up the lines of one page that
+    hold all the given words. Refresh stale pages, or mark a page current."""
     import json
     import subprocess
     w = wiki_dir()
@@ -1282,8 +1475,10 @@ def cmd_wiki(args):
     pages = sorted(f[:-3] for f in os.listdir(w) if f.endswith(".md"))
 
     def save():
-        with open(os.path.join(w, "state.json"), "w", encoding="utf-8") as f:
+        p = os.path.join(w, "state.json")
+        with open(p + ".tmp", "w", encoding="utf-8") as f:
             json.dump(state, f, indent=1, sort_keys=True)
+        os.replace(p + ".tmp", p)
 
     def page_path(name):
         if name not in pages:
@@ -1319,6 +1514,10 @@ def cmd_wiki(args):
                 print("%s: fresh." % name)
                 continue
             if not src.get("build"):
+                if name not in state:
+                    print("%s: no baseline and no build command; update the page by hand, then run %s wiki mark %s."
+                          % (name, ME, name))
+                    continue
                 print("%s: %s changed, no build command; update the page by hand, then "
                       "run %s wiki mark %s:" % (name, plural(len(changed), "file"), ME, name))
                 print("\n".join("  " + p for p in changed[:30]))
