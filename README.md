@@ -2,7 +2,7 @@
 
 Permanent memory for AI agents. A one-page prompt, a script, plug and play.
 
-This fork (`feat/v2-format`) adds three things to
+This fork (`feat/v2-format`) adds four things to
 [VictorTaelin/OptMem](https://github.com/VictorTaelin/OptMem), with the same
 log format: pinned memories that never blur, per-project modules, ranked
 keyword search, and hot/warm/cold tiers in wake. See
