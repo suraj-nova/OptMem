@@ -717,6 +717,13 @@ js = "export const a = (x) => x\nexport function b(y) {\n  if (y) { return 1 }\n
 check(cli.js_signatures(js) == cli.js_signatures(js.replace("return 1", "return 2")), "a JS body edit counted")
 check(cli.js_signatures(js) != cli.js_signatures(js.replace("b(y)", "b(y, w)")), "a JS parameter change was missed")
 check(not any("if" in s for s in cli.js_signatures(js)), "a JS if block was read as a method")
+imp = "import {\n  a,\n  type B,\n} from ./x;\nexport { c } from ./y;\nconst L = lazy(\n  async () => import(./z),\n);\n"
+comp = "export function Page() {\n  const x = useQuery(q(id));\n  toggle(a, b);\n  return <div>{'{'}</div>;\n}\nexport const Y = 1;\n"
+check(cli.js_signatures(comp) == ["export function Page()", "export const Y"],
+      "body locals or calls read as signatures: %s" % cli.js_signatures(comp))
+check(cli.js_signatures(js) == ["export const a", "export function b(y)", "class K", "m(z)"],
+      "top-level or class method missed: %s" % cli.js_signatures(js))
+check(cli.js_signatures(imp) == ["const L"], "imports or inline arrows read as signatures: %s" % cli.js_signatures(imp))
 
 d8 = tempfile.mkdtemp()
 repo, wdir = os.path.join(d8, "repo"), os.path.join(d8, "wiki")
@@ -768,6 +775,11 @@ check("fresh" in wiki().stdout, "the page was still stale after a rebuild")
 check(wiki("app", "BUILT").stdout.strip() == "| x | built |", "lookup did not return the matching line")
 check(wiki("app", "nothing-here").stdout.strip() == "No match.", "lookup of a missing word")
 check(not os.path.exists(os.path.join(d8, "none")), "wiki created a memory store")
+with open(os.path.join(wdir, "sources.json"), "w") as f:
+    _json.dump({"app": {"repo": repo, "branch": "nope"}}, f)
+r = wiki()
+check(r.returncode == 1 and "git ls-tree failed" in r.stderr and "Traceback" not in r.stderr,
+      "a missing branch was not a clean error: " + r.stderr[-200:])
 shutil.rmtree(d8)
 
 shutil.rmtree(d2)

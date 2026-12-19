@@ -1204,13 +1204,28 @@ def py_signatures(src):
 
 
 def js_signatures(src):
-    # ponytail: a line regex, not a parser; multi-line signatures count by
-    # their first line only. Swap in a real TS parser if that proves too coarse.
-    out = []
+    """Top-level declarations and class methods, found by counting braces."""
+    # ponytail: line regexes plus brace counting, not a parser; strings and
+    # comments are stripped per line, so a multi-line template literal holding
+    # braces can throw the count off. Swap in a TS parser if that bites.
+    out, importing, depth, classes = [], False, 0, []
     for line in src.splitlines():
-        if JS_DECL.match(line) or JS_METHOD.match(line):
-            sig = re.split(r"\{|=>|=(?!=)", line, maxsplit=1)[0]
-            out.append(" ".join(sig.split()))
+        if importing or re.match(r"\s*(import|export)\s.*\bfrom\b|\s*import\s", line):
+            importing = not re.search(r"\bfrom\s|;\s*$", line)  # imports define nothing
+            continue
+        code = re.sub(r"//.*|'(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\"|`(?:\\.|[^`\\])*`", "", line)
+        top = depth == 0 and JS_DECL.match(line)
+        method = classes and depth == classes[-1] and JS_METHOD.match(line)
+        if top or method:
+            sig = " ".join(re.split(r"\{|=>|=(?!=)", line, maxsplit=1)[0].split())
+            if not re.match(r"(async\s*)?\(", sig):  # an inline arrow, not a method
+                out.append(sig)
+        opens, closes = code.count("{"), code.count("}")
+        if depth == 0 and re.search(r"\bclass\s+[\w$]+", code) and opens > closes:
+            classes.append(1)
+        depth = max(depth + opens - closes, 0)
+        while classes and depth < classes[-1]:
+            classes.pop()
     return out
 
 
@@ -1222,8 +1237,11 @@ def wiki_hashes(src, ref=None):
     ref = ref or "origin/" + src["branch"]
 
     def git(*a, **kw):
-        return subprocess.run(["git", "-C", repo] + list(a), capture_output=True,
-                              check=True, **kw).stdout
+        r = subprocess.run(["git", "-C", repo] + list(a), capture_output=True, **kw)
+        if r.returncode:
+            die("wiki: git %s failed in %s: %s" % (a[0], pretty(repo),
+                                                   r.stderr.decode(errors="replace").strip()))
+        return r.stdout
     paths = [p for p in git("ls-tree", "-r", "--name-only", ref).decode().splitlines()
              if p.endswith(WIKI_EXT) and not WIKI_SKIP.search(p)
              and p.startswith(tuple(src.get("paths") or [""]))]
