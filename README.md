@@ -1,13 +1,18 @@
 # OptMem
 
-Permanent memory for AI agents. A 426-token prompt, a script, plug and play.
+Permanent memory for AI agents. A one-page prompt, a script, plug and play.
+
+This fork (`feat/sharp-memory`) adds three things to
+[VictorTaelin/OptMem](https://github.com/VictorTaelin/OptMem), with the same
+log format: pinned memories that never blur, per-project modules, and ranked
+keyword search. See [Pins, modules, ranked search](#pins-modules-ranked-search).
 
 ![how OptMem works](anim/optmem.gif)
 
 ## Install
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/VictorTaelin/OptMem/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/suraj-nova/OptMem/feat/sharp-memory/install.sh | sh
 ```
 
 It prints a `## Memory` block. Paste that at the top of your agent's
@@ -38,10 +43,11 @@ background.
 
 ```
 ~/.optmem/
-  memo          the tool: one file of Python 3, no dependencies
+  memo          the tool: one file of Python 3, standard library only
   memory/
     LOG.txt     every memory, one per line, append-only, never edited
     TREE/       the summaries: a cache, rebuildable from the log alone
+    index.db    SQLite cache of the log for pins, modules and search
     config      the sizes, written by `memo config`
 ```
 
@@ -49,6 +55,7 @@ background.
 memo config                  # show the sizes
 memo config WAKE_LINES=300   # how many lines wake prints (96 ≈ 8k tokens)
 memo config WAKE_LINES=      # back to the default
+memo config PIN_LINES=8      # most pins wake shows (default 16)
 ```
 
 `WAKE_LINES` is the only size worth touching, and it is a reading budget, not
@@ -117,8 +124,47 @@ When you spawn one, write: `You are a subagent. Don't run memo.`
 
 ## Pins, modules, ranked search
 
-Tags are stored inside a memory's text as a prefix (`[PIN] [@auth] text`), so
-the log format is unchanged: old memories, `nap`, `zoom` and `recall` work as
-before. Pins take their lines from wake's budget, so wake stays the same size.
-`index.db` in the memory directory is a cache of the log for `search`, `mod`
-and pins; delete it any time and the next command rebuilds it.
+Plain OptMem blurs every old memory into summaries, rules included, and finds
+old memories only by regex. This fork adds:
+
+- **Pins.** `--pin` (a rule or invariant) and `--decision` (a choice and why)
+  are shown word for word at the top of every wake, however old.
+- **Modules.** `--mod <name>` ties a memory to a project; `memo mod <name>`
+  lists them, newest first.
+- **Ranked search.** `memo search <words>` returns the best 15 matches by
+  BM25. Words match whole, so `fork` does not find "forked"; use `recall`
+  for partial or exact text.
+
+```sh
+memo note "API keys live in the vault, never in .env" --pin --mod billing
+memo note "chose Postgres over Mongo: we need joins" --decision
+memo search vault keys
+memo mod billing
+```
+
+Wake then opens with the pins, before the usual timeline:
+
+```
+Pinned, always verbatim:
+#12 2026-12-01 [PIN] [@billing] API keys live in the vault, never in .env
+#40 2026-12-09 [DECISION] chose Postgres over Mongo: we need joins
+
+Timeline:
+#0-31 ...
+```
+
+How it works:
+
+- Tags are stored inside a memory's text as a prefix (`[PIN] [@billing] text`),
+  so the log format is unchanged: old memories, `nap`, `zoom` and `recall`
+  work as before. Typing a tag into the text by hand is refused; use the flags.
+- Pins take their lines from wake's budget (`WAKE_LINES`), so wake stays the
+  same size. The newest `PIN_LINES` pins show.
+- `index.db` is a cache of the log, caught up on each command under the same
+  lock as writes. Delete it any time and the next command rebuilds it.
+- `search` needs SQLite with FTS5, which every recent Python ships. Without
+  it, `search` says so and points to `recall`; everything else still works.
+
+Upgrading from upstream: run the install line above. Existing memories are
+kept and indexed on the first command; they carry no tags, so pin what
+matters again with `--pin`.
