@@ -22,8 +22,12 @@ The tool lands at `~/.optmem/memo`; put `~/.optmem` on `PATH` to type `memo`.
 |---|---|
 | `memo wake` | read the memory — the first command of every session |
 | `memo note "..."` | record one memory: one line, up to 280 bytes |
+| `memo note "..." --pin` / `--decision` | a memory wake always shows verbatim, at the top |
+| `memo note "..." --mod <name>` | tie a memory to a project or module |
 | `memo nap` | answer the merges that came due |
 | `memo recall <regex>` | search every memory ever recorded, word for word |
+| `memo search <words>` | ranked keyword search (SQLite FTS5, BM25) |
+| `memo mod <name>` | every memory noted with `--mod <name>` |
 | `memo zoom <lo>-<hi>` | open a tree node into its two halves |
 | `memo forget <lo>-<hi>` | drop a bad summary; the next nap rebuilds it |
 
@@ -84,6 +88,10 @@ learn about their life (even indirectly), any event of lasting effect.
 
 Do not register redundant memories.
 
+Add `--pin` to a rule or invariant that must never blur, `--decision` to a
+choice made and why: wake always shows those verbatim, at the top. Add
+`--mod <name>` to tie a memory to a project or module.
+
 If `~/.optmem/memo note` asks a compression: do it before your next action.
 
 Never edit or delete anything under `~/.optmem/memory`: the tool manages it.
@@ -91,6 +99,8 @@ Never edit or delete anything under `~/.optmem/memory`: the tool manages it.
 ### When you need an old memory: search, or navigate
 
 `~/.optmem/memo recall <regex>` searches every memory, word for word.
+`~/.optmem/memo search <words>` ranks every memory by those words, best first.
+`~/.optmem/memo mod <name>` lists every memory noted with `--mod <name>`.
 
 Your memories also form a binary tree: #0-1, #2-3 ... exist as one-line
 summaries, pairs of those as #0-3, and so on -- every `#a-b` line wake
@@ -104,3 +114,11 @@ A subagent is not: it must never run `memo`, because it cannot judge what
 is already known, and its notes would arrive duplicated and incorrectly.
 When you spawn one, write: `You are a subagent. Don't run memo.`
 ```
+
+## Pins, modules, ranked search
+
+Tags are stored inside a memory's text as a prefix (`[PIN] [@auth] text`), so
+the log format is unchanged: old memories, `nap`, `zoom` and `recall` work as
+before. Pins take their lines from wake's budget, so wake stays the same size.
+`index.db` in the memory directory is a cache of the log for `search`, `mod`
+and pins; delete it any time and the next command rebuilds it.

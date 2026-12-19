@@ -3,9 +3,12 @@
 
   {memo} init             create this memory; print the setup block.
   {memo} wake [part [T]]  read your memory. Run first, every session.
-  {memo} note "..."       record one memory: one short line.
+  {memo} note "..." [--pin|--decision] [--mod X]
+                          record one memory: one short line.
   {memo} nap [id "..."]   do the pending compressions.
   {memo} recall <regex>   search every memory ever recorded.
+  {memo} search <words>   ranked keyword search over every memory.
+  {memo} mod <name>       every memory noted with --mod <name>.
   {memo} zoom <lo>-<hi>   open a tree node: its two halves.
   {memo} forget <lo>-<hi> drop a bad summary; nap rebuilds it.
   {memo} config [NAME=N]  show this memory's sizes, or change one.
@@ -52,6 +55,7 @@ KNOBS = {
     "ENTRY_CHARS": (280, "the longest one memory may be, in bytes"),
     "PART_CHARS": (20000, "output paging: largest part, in bytes"),
     "PART_LINES": (500, "output paging: largest part, in lines"),
+    "PIN_LINES": (16, "pinned memories wake shows first, verbatim"),
 }
 WAKE_LINES = KNOBS["WAKE_LINES"][0]  # ~8k tokens of dense text, in 2 parts
 ENTRY_CHARS = KNOBS["ENTRY_CHARS"][0]
@@ -61,6 +65,7 @@ ENTRY_CHARS = KNOBS["ENTRY_CHARS"][0]
 # parts that fit all of them. These are transport limits, not memory limits.
 PART_CHARS = KNOBS["PART_CHARS"][0]
 PART_LINES = KNOBS["PART_LINES"][0]
+PIN_LINES = KNOBS["PIN_LINES"][0]
 
 RAW_MAX = 16  # blocks up to this many memories compress from the raw log
 
@@ -432,6 +437,80 @@ def check(text):
     return text
 
 
+# ---------------------------------------------------------------- tags
+
+# Tags live INSIDE a memory's text, as a prefix: `[PIN] [@auth] text`. The log
+# format never changes, so every old memory stays valid and every old command
+# still reads it. A pinned memory ([PIN] or [DECISION]) is always printed
+# verbatim at the top of wake; a module ([@name]) is a filter for `memo mod`.
+PIN_TAGS = ("PIN", "DECISION")
+META = re.compile(r"(?:\[(PIN|DECISION)\] )?(?:\[@([\w.-]+)\] )?")
+
+
+def meta(text):
+    """(tag, module) of a memory's text; either may be None."""
+    return META.match(text).groups()
+
+
+def compose(text, tag, mod):
+    return "%s%s%s" % ("[%s] " % tag if tag else "", "[@%s] " % mod if mod else "", text)
+
+
+# ---------------------------------------------------------------- index
+
+# index.db is a CACHE of the log, never a source of truth: one row per memory
+# plus an FTS5 table for ranked search. The log is append-only, so the cache
+# only ever catches up on its tail, and deleting it costs one rebuild.
+
+def index(d):
+    """The index, caught up with the log. Returns (db, has_fts)."""
+    import sqlite3
+    p = os.path.join(d, "index.db")
+    lock = locked(d)
+    try:
+        db = sqlite3.connect(p)
+        db.execute("CREATE TABLE IF NOT EXISTS mem (id INTEGER PRIMARY KEY, "
+                   "date TEXT, tag TEXT, mod TEXT, text TEXT)")
+        db.execute("CREATE INDEX IF NOT EXISTS mem_tag ON mem(tag)")
+        db.execute("CREATE INDEX IF NOT EXISTS mem_mod ON mem(mod)")
+        fresh = not db.execute("SELECT 1 FROM sqlite_master WHERE name='fts'").fetchone()
+        try:
+            db.execute("CREATE VIRTUAL TABLE IF NOT EXISTS fts USING "
+                       "fts5(text, content='mem', content_rowid='id')")
+            if fresh:  # FTS5 arrived after the rows did: index them all
+                db.execute("INSERT INTO fts(fts) VALUES('rebuild')")
+            has_fts = True
+        except sqlite3.OperationalError:  # this Python's SQLite lacks FTS5
+            has_fts = False
+        have = db.execute("SELECT COALESCE(MAX(id) + 1, 0) FROM mem").fetchone()[0]
+        T = log_len(d)
+        for lo in range(have, T, 4096):
+            rows = [(i, date, *meta(text), text)
+                    for i, date, text in log_slice(d, lo, min(T, lo + 4096))]
+            db.executemany("INSERT INTO mem VALUES (?, ?, ?, ?, ?)", rows)
+            if has_fts:
+                db.executemany("INSERT INTO fts(rowid, text) VALUES (?, ?)",
+                               [(r[0], r[4]) for r in rows])
+        db.commit()
+        return db, has_fts
+    except sqlite3.DatabaseError as e:
+        die("%s is broken (%s). It is only a cache: delete it, the next "
+            "command rebuilds it." % (pretty(p), e))
+    finally:
+        lock.close()
+
+
+def newest(lines):
+    """The newest lines that fit one part, oldest first, like recall."""
+    out, size = [], 0
+    for line in lines:
+        size += len(line.encode()) + 1
+        if size > PART_CHARS:
+            break
+        out.append(line)
+    return out[::-1]
+
+
 # ---------------------------------------------------------------- naps
 
 def pending(d, T, limit=None):
@@ -520,6 +599,10 @@ learn about their life (even indirectly), any event of lasting effect.
 
 Do not register redundant memories.
 
+Add `--pin` to a rule or invariant that must never blur, `--decision` to a
+choice made and why: wake always shows those verbatim, at the top. Add
+`--mod <name>` to tie a memory to a project or module.
+
 If `{memo} note` asks a compression: do it before your next action.
 
 Never edit or delete anything under `{data}`: the tool manages it.
@@ -527,6 +610,8 @@ Never edit or delete anything under `{data}`: the tool manages it.
 ### When you need an old memory: search, or navigate
 
 `{memo} recall <regex>` searches every memory, word for word.
+`{memo} search <words>` ranks every memory by those words, best first.
+`{memo} mod <name>` lists every memory noted with `--mod <name>`.
 
 Your memories also form a binary tree: #0-1, #2-3 ... exist as one-line
 summaries, pairs of those as #0-3, and so on -- every `#a-b` line wake
@@ -601,7 +686,17 @@ def cmd_wake(d, args):
         print("You are awake.")
         return
     lines = []
-    for lo, hi in cover(T, WAKE_LINES):
+    db, _ = index(d)
+    pins = db.execute("SELECT id, date, text FROM mem WHERE tag IS NOT NULL "
+                      "AND id < ? ORDER BY id DESC LIMIT ?",
+                      (T, min(PIN_LINES, WAKE_LINES - 1))).fetchall()
+    if pins:
+        # Pins take their lines from the same budget, so wake stays the size
+        # it was: what they cost is paid by blurring the past a little more.
+        lines += ["Pinned, always verbatim:"]
+        lines += ["#%d %s %s" % r for r in reversed(pins)]
+        lines += ["", "Timeline:"]
+    for lo, hi in cover(T, WAKE_LINES - len(pins)):
         if hi - lo == 1:
             lines.append("#%d %s %s" % log_get(d, lo))
         else:
@@ -652,10 +747,24 @@ def cmd_wake(d, args):
 
 
 def cmd_note(d, args):
-    if len(args) != 1:
-        die("usage: %s note \"<one line, at most %d bytes>\""
-            % (ME, ENTRY_CHARS))
-    text = check(args[0])
+    usage = ("usage: %s note \"<one line, at most %d bytes>\" "
+             "[--pin|--decision] [--mod <name>]" % (ME, ENTRY_CHARS))
+    tag, mod, words, args = None, None, [], list(args)
+    while args:
+        a = args.pop(0)
+        if a in ("--pin", "--decision") and not tag:
+            tag = a[2:].upper()
+        elif a == "--mod" and args and mod is None:
+            mod = args.pop(0)
+            if not re.fullmatch(r"[\w.-]+", mod):
+                die("--mod %s: a module is one word of letters, digits, _ . -" % mod)
+        else:
+            words.append(a)
+    if len(words) != 1:
+        die(usage)
+    if meta(words[0].strip()) != (None, None):
+        die("Write tags with --pin, --decision and --mod, not in the text.")
+    text = check(compose(words[0].strip(), tag, mod))
     i = log_append(d, [(datetime.date.today().isoformat(), text)])
     print("Saved as #%d." % i)
     nap = next_nap(d, i + 1)
@@ -759,6 +868,46 @@ def cmd_recall(d, args):
         print("%s." % plural(hits, "match"))
 
 
+def cmd_search(d, args):
+    """Ranked keyword search (BM25) over every memory, served from the index.
+    recall answers "where is this exact string"; search answers "what do I
+    know about this"."""
+    words = " ".join(args).split()
+    if not words:
+        die("usage: %s search <words>" % ME)
+    db, has_fts = index(d)
+    if not has_fts:
+        die("This Python's SQLite has no FTS5. Use: %s recall <regex>" % ME)
+    # Each word quoted, so `-`, `:` and `*` are text, not query syntax.
+    q = " ".join('"%s"' % w.replace('"', '""') for w in words)
+    rows = db.execute("SELECT m.id, m.date, m.text FROM fts JOIN mem m "
+                      "ON m.id = fts.rowid WHERE fts MATCH ? "
+                      "ORDER BY bm25(fts) LIMIT 15", (q,)).fetchall()
+    if not rows:
+        print("No match.")
+        return
+    print("\n".join("#%d %s %s" % r for r in rows))
+    print("%s, best first." % plural(len(rows), "match"))
+
+
+def cmd_mod(d, args):
+    if len(args) != 1:
+        die("usage: %s mod <name>" % ME)
+    db, _ = index(d)
+    rows = db.execute("SELECT id, date, text FROM mem WHERE mod = ? "
+                      "ORDER BY id DESC", (args[0],)).fetchall()
+    if not rows:
+        print("No memory noted with --mod %s." % args[0])
+        return
+    out = newest("#%d %s %s" % r for r in rows)
+    print("\n".join(out))
+    if len(out) < len(rows):
+        print("Newest %d of %s. Use search to narrow."
+              % (len(out), plural(len(rows), "memory")))
+    else:
+        print("%s." % plural(len(rows), "memory"))
+
+
 def cmd_zoom(d, args):
     """One node of the tree, opened: its two halves, each rendered as wake
     renders it -- a summary, or the raw memory once a half is single. The
@@ -825,7 +974,8 @@ def cmd_import(d, args):
 
 COMMANDS = {"init": cmd_init, "wake": cmd_wake, "note": cmd_note,
             "nap": cmd_nap, "recall": cmd_recall, "zoom": cmd_zoom,
-            "forget": cmd_forget, "config": cmd_config, "import": cmd_import}
+            "forget": cmd_forget, "config": cmd_config, "import": cmd_import,
+            "search": cmd_search, "mod": cmd_mod}
 
 
 def main():

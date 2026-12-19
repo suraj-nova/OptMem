@@ -13,11 +13,15 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import importlib.util
 from importlib.machinery import SourceFileLoader
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 MEMO = os.path.join(HERE, "memo")
-cli = SourceFileLoader("memo_cli", MEMO).load_module()
+# load_module() is gone in newer Pythons; this works on all of them.
+_spec = importlib.util.spec_from_loader("memo_cli", SourceFileLoader("memo_cli", MEMO))
+cli = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(cli)
 cover = cli.cover
 
 
@@ -607,6 +611,41 @@ for _ in range(3):
 check(fingerprint(d) == before, "init modified an existing memory")
 r = run("wake")
 check(r.stdout.rstrip().endswith("You are awake."), "wake broke after re-init")
+
+# ---- pins, modules, ranked search ------------------------------------
+d6 = tempfile.mkdtemp(prefix="optmem-test-")
+os.environ["MEMORY_DIR"] = d6
+with contextlib.redirect_stdout(io.StringIO()):
+    cli.cmd_init(d6, [])
+for i in range(300):
+    run("note", "routine work item %d" % i, store=d6)
+run("note", "never deploy on friday", "--pin", store=d6)
+run("note", "chose sqlite over postgres", "--decision", "--mod", "db", store=d6)
+run("note", "MDT-17742 token refresh fix", "--mod", "auth", store=d6)
+for i in range(40):
+    run("note", "more routine %d" % i, store=d6)
+r = run("nap", store=d6)
+while nap_id(r.stdout):   # a fake compressor: any short line will do
+    r = run("nap", nap_id(r.stdout), "summary", store=d6)
+out = run("wake", store=d6).stdout
+head = out.split("Timeline:")[0]
+check("[PIN] never deploy on friday" in head, "a pin is not at the top of wake")
+check("[DECISION] [@db] chose sqlite" in head, "a decision is not at the top of wake")
+body = [l for l in out.splitlines() if l.startswith("#")]
+check(len(body) <= WAKE_LINES, "pins grew wake past its budget: %d" % len(body))
+r = run("search", "MDT-17742", store=d6)
+check(r.stdout.startswith("#302 ") and "token refresh" in r.stdout, "search missed a hyphenated id: " + r.stdout)
+check("No match" in run("search", "nonexistentword", store=d6).stdout, "search invented a match")
+r = run("mod", "auth", store=d6)
+check("#302 " in r.stdout and "1 memory." in r.stdout, "mod did not list its memory: " + r.stdout)
+check(run("note", "[PIN] sneaky", store=d6).returncode == 1, "a tag typed in the text was accepted")
+check(run("note", "x", "--mod", "a b", store=d6).returncode == 1, "a two-word module was accepted")
+check(run("note", "a", "b", store=d6).returncode == 1, "two texts were accepted")
+os.remove(os.path.join(d6, "index.db"))   # the index is a cache: losing it loses nothing
+check("#302 " in run("search", "token", store=d6).stdout, "the index did not rebuild from the log")
+r = run("wake", "1", "300", store=d6)
+check("never deploy" not in r.stdout, "wake as of T showed a pin noted after T")
+shutil.rmtree(d6)
 
 shutil.rmtree(d2)
 shutil.rmtree(d)
