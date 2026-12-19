@@ -14,6 +14,9 @@
   {memo} config [NAME=N]  show this memory's sizes, or change one.
   {memo} import <file>    bulk-load dated memories (bootstrap only).
 
+Wake shows three tiers: hot (pins), warm (memories search, recall, mod or
+zoom returned in a focused lookup lately), cold (the rest, summarized).
+
 The memories live in ~/.optmem/memory, or in $MEMORY_DIR if set.
 See github.com/VictorTaelin/OptMem.
 """
@@ -56,6 +59,8 @@ KNOBS = {
     "PART_CHARS": (20000, "output paging: largest part, in bytes"),
     "PART_LINES": (500, "output paging: largest part, in lines"),
     "PIN_LINES": (16, "pinned memories wake shows first, verbatim"),
+    "WARM_LINES": (8, "recently used memories wake shows next, verbatim"),
+    "WARM_DAYS": (14, "days a used memory stays warm"),
 }
 WAKE_LINES = KNOBS["WAKE_LINES"][0]  # ~8k tokens of dense text, in 2 parts
 ENTRY_CHARS = KNOBS["ENTRY_CHARS"][0]
@@ -66,6 +71,9 @@ ENTRY_CHARS = KNOBS["ENTRY_CHARS"][0]
 PART_CHARS = KNOBS["PART_CHARS"][0]
 PART_LINES = KNOBS["PART_LINES"][0]
 PIN_LINES = KNOBS["PIN_LINES"][0]
+WARM_LINES = KNOBS["WARM_LINES"][0]
+WARM_DAYS = KNOBS["WARM_DAYS"][0]
+WARM_HITS = 15  # a lookup this focused or less warms what it returned
 
 RAW_MAX = 16  # blocks up to this many memories compress from the raw log
 
@@ -500,6 +508,46 @@ def index(d):
         lock.close()
 
 
+def heat(d):
+    """Usage counts, kept apart from index.db so rebuilding the index keeps
+    them. Deleting heat.db only cools every memory."""
+    import sqlite3
+    db = sqlite3.connect(os.path.join(d, "heat.db"))
+    db.execute("CREATE TABLE IF NOT EXISTS heat (id INTEGER PRIMARY KEY, "
+               "uses INTEGER, last TEXT)")
+    return db
+
+
+def touch(d, ids):
+    """Warm the memories a focused lookup returned. A broad one (more than
+    WARM_HITS results) says nothing about what mattered, so it warms none."""
+    ids = list(ids)
+    if not ids or len(ids) > WARM_HITS:
+        return
+    lock = locked(d)
+    try:
+        db = heat(d)
+        db.executemany("INSERT INTO heat VALUES (?, 1, ?) ON CONFLICT(id) DO "
+                       "UPDATE SET uses = uses + 1, last = excluded.last",
+                       [(i, datetime.date.today().isoformat()) for i in ids])
+        db.commit()
+    finally:
+        lock.close()
+
+
+def warm(d, T, skip, limit):
+    """The warm tier: memories used in the last WARM_DAYS, most used first."""
+    if limit < 1:
+        return []
+    since = (datetime.date.today()
+             - datetime.timedelta(days=WARM_DAYS)).isoformat()
+    rows = heat(d).execute("SELECT id FROM heat WHERE last >= ? AND id < ? "
+                           "ORDER BY uses DESC, last DESC, id DESC",
+                           (since, T)).fetchall()
+    out = [log_get(d, i) for (i,) in rows if i not in skip]
+    return out[:limit]
+
+
 def newest(lines):
     """The newest lines that fit one part, oldest first, like recall."""
     out, size = [], 0
@@ -600,7 +648,8 @@ learn about their life (even indirectly), any event of lasting effect.
 Do not register redundant memories.
 
 Add `--pin` to a rule or invariant that must never blur, `--decision` to a
-choice made and why: wake always shows those verbatim, at the top. Add
+choice made and why: wake always shows those verbatim, at the top (hot).
+Memories you look up lately show verbatim next (warm). Add
 `--mod <name>` to tie a memory to a project or module.
 
 If `{memo} note` asks a compression: do it before your next action.
@@ -687,16 +736,33 @@ def cmd_wake(d, args):
         return
     lines = []
     db, _ = index(d)
+    # Three tiers. Hot: pins, always verbatim. Warm: memories used lately,
+    # verbatim while they stay in use. Cold: the rest, blurred by the tree.
+    # Hot and warm take their lines from the same budget, so wake stays the
+    # size it was: what they cost is paid by blurring the past a little more.
+    # The timeline cannot shrink below the tree's coarsest cover (about
+    # log2 T blocks), so hot and warm only get what is left above that floor.
+    spare = max(0, WAKE_LINES - len(cover(T, 1)))
     pins = db.execute("SELECT id, date, text FROM mem WHERE tag IS NOT NULL "
                       "AND id < ? ORDER BY id DESC LIMIT ?",
-                      (T, min(PIN_LINES, WAKE_LINES - 1))).fetchall()
+                      (T, min(PIN_LINES, spare))).fetchall()
+    hot = {r[0] for r in pins}
+    room = min(WARM_LINES, spare - len(pins))
+    warms = warm(d, T, hot, room)
+    blocks = cover(T, WAKE_LINES - len(pins) - len(warms))
+    shown = {lo for lo, hi in blocks if hi - lo == 1}
+    warms = [r for r in warms if r[0] not in shown]  # already raw below
     if pins:
-        # Pins take their lines from the same budget, so wake stays the size
-        # it was: what they cost is paid by blurring the past a little more.
-        lines += ["Pinned, always verbatim:"]
+        lines += ["Hot, pinned, always verbatim:"]
         lines += ["#%d %s %s" % r for r in reversed(pins)]
-        lines += ["", "Timeline:"]
-    for lo, hi in cover(T, WAKE_LINES - len(pins)):
+        lines += [""]
+    if warms:
+        lines += ["Warm, used in the last %d days:" % WARM_DAYS]
+        lines += ["#%d %s %s" % r for r in sorted(warms)]
+        lines += [""]
+    if lines:
+        lines += ["Timeline:"]
+    for lo, hi in blocks:
         if hi - lo == 1:
             lines.append("#%d %s %s" % log_get(d, lo))
         else:
@@ -861,6 +927,7 @@ def cmd_recall(d, args):
         print("No match.")
         return
     print("\n".join(out))
+    touch(d, (int(l[1:].split()[0]) for l in out) if hits == len(out) else ())
     if len(out) < hits:
         print("Newest %d of %s. Narrow the regex."
               % (len(out), plural(hits, "match")))
@@ -888,6 +955,7 @@ def cmd_search(d, args):
         return
     print("\n".join("#%d %s %s" % r for r in rows))
     print("%s, best first." % plural(len(rows), "match"))
+    touch(d, (r[0] for r in rows))
 
 
 def cmd_mod(d, args):
@@ -901,6 +969,7 @@ def cmd_mod(d, args):
         return
     out = newest("#%d %s %s" % r for r in rows)
     print("\n".join(out))
+    touch(d, (r[0] for r in rows))
     if len(out) < len(rows):
         print("Newest %d of %s. Use search to narrow."
               % (len(out), plural(len(rows), "memory")))
@@ -926,6 +995,7 @@ def cmd_zoom(d, args):
             continue  # the future: no memories there yet
         if b - a == 1:
             print("#%d %s %s" % log_get(d, a))
+            touch(d, [a])  # zoomed down to a raw memory: it was wanted
         else:
             print("#%d-%d %s" % (a, b - 1, tree_get(d, a, b)
                                  or "not compressed yet"))

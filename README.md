@@ -2,10 +2,12 @@
 
 Permanent memory for AI agents. A one-page prompt, a script, plug and play.
 
-This fork (`feat/sharp-memory`) adds three things to
+This fork (`feat/sharp-memory`) adds four things to
 [VictorTaelin/OptMem](https://github.com/VictorTaelin/OptMem), with the same
-log format: pinned memories that never blur, per-project modules, and ranked
-keyword search. See [Pins, modules, ranked search](#pins-modules-ranked-search).
+log format: pinned memories that never blur, per-project modules, ranked
+keyword search, and hot/warm/cold tiers in wake. See
+[Pins, modules, ranked search](#pins-modules-ranked-search) and
+[Hot, warm, cold](#hot-warm-cold).
 
 ![how OptMem works](anim/optmem.gif)
 
@@ -48,6 +50,7 @@ background.
     LOG.txt     every memory, one per line, append-only, never edited
     TREE/       the summaries: a cache, rebuildable from the log alone
     index.db    SQLite cache of the log for pins, modules and search
+    heat.db     which memories were looked up lately, for the warm tier
     config      the sizes, written by `memo config`
 ```
 
@@ -56,6 +59,8 @@ memo config                  # show the sizes
 memo config WAKE_LINES=300   # how many lines wake prints (96 ≈ 8k tokens)
 memo config WAKE_LINES=      # back to the default
 memo config PIN_LINES=8      # most pins wake shows (default 16)
+memo config WARM_LINES=4     # most warm memories wake shows (default 8)
+memo config WARM_DAYS=30     # days a looked-up memory stays warm (default 14)
 ```
 
 `WAKE_LINES` is the only size worth touching, and it is a reading budget, not
@@ -96,7 +101,8 @@ learn about their life (even indirectly), any event of lasting effect.
 Do not register redundant memories.
 
 Add `--pin` to a rule or invariant that must never blur, `--decision` to a
-choice made and why: wake always shows those verbatim, at the top. Add
+choice made and why: wake always shows those verbatim, at the top (hot).
+Memories you look up lately show verbatim next (warm). Add
 `--mod <name>` to tie a memory to a project or module.
 
 If `~/.optmem/memo note` asks a compression: do it before your next action.
@@ -145,9 +151,12 @@ memo mod billing
 Wake then opens with the pins, before the usual timeline:
 
 ```
-Pinned, always verbatim:
+Hot, pinned, always verbatim:
 #12 2026-12-01 [PIN] [@billing] API keys live in the vault, never in .env
 #40 2026-12-09 [DECISION] chose Postgres over Mongo: we need joins
+
+Warm, used in the last 14 days:
+#27 2026-12-04 invoice job retries 3 times, then pages on-call
 
 Timeline:
 #0-31 ...
@@ -171,12 +180,24 @@ matters again with `--pin`.
 
 ## Hot, warm, cold
 
-Not on this branch. Branch
-[`feat/v2-format`](https://github.com/suraj-nova/OptMem/tree/feat/v2-format#hot-warm-cold)
-adds tiers to wake: hot (pins, always verbatim), warm (memories a focused
-lookup returned in the last `WARM_DAYS` days, verbatim), cold (the rest,
-summarized). Install it with:
+Wake sorts memories into three tiers, all inside the same `WAKE_LINES`
+budget:
 
-```sh
-curl -fsSL https://raw.githubusercontent.com/suraj-nova/OptMem/feat/v2-format/memo -o ~/.optmem/memo
-```
+| Tier | What | How wake shows it |
+|---|---|---|
+| Hot | `--pin` and `--decision` memories | verbatim, at the top, always |
+| Warm | memories a lookup returned in the last `WARM_DAYS` days | verbatim, after hot, most used first |
+| Cold | everything else | blurred into the tree's summaries |
+
+A memory turns warm when `search`, `mod` or `recall` returns it in a focused
+lookup (15 results or fewer), or when `zoom` opens down to it. A broad lookup
+warms nothing: it says nothing about what mattered. A memory nobody looks up
+for `WARM_DAYS` cools back down on its own; nothing is ever deleted.
+
+Recent memories already shown word for word in the timeline are left out of
+warm, so no line is printed twice. Hot and warm take lines only above the
+tree's minimum (about log2 of the memory count), so the timeline always
+covers the whole past.
+
+Usage counts live in `heat.db`, apart from `index.db`, so rebuilding the
+index keeps them. Delete `heat.db` and every memory is cold again.

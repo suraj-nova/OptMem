@@ -38,7 +38,8 @@ def complete(T):
 # The shipped defaults. A fresh process starts from these, so an in-process
 # call must too, or one store's config would leak into the next.
 DEFAULTS = {k: getattr(cli, k) for k in
-            ("ENTRY_CHARS", "WAKE_LINES", "PART_CHARS", "PART_LINES")}
+            ("ENTRY_CHARS", "WAKE_LINES", "PART_CHARS", "PART_LINES",
+             "PIN_LINES", "WARM_LINES", "WARM_DAYS")}
 
 N = 2000
 WAKE_LINES = cli.WAKE_LINES   # the shipped budget, not a second copy of it
@@ -594,7 +595,7 @@ def fingerprint(path):
 # nothing is recomputed, because a size only selects what gets printed.
 r = run("config", "WAKE_LINES=12")
 check("12" in r.stdout and "default 96" in r.stdout, "config did not set:\n" + r.stdout)
-check(len(run("wake").stdout.splitlines()) <= 13, "wake ignored the new size")
+check(sum(l.startswith("#") for l in run("wake").stdout.splitlines()) <= 12, "wake ignored the new size")
 r = run("config", "WAKE_LINES=")
 check("default" not in r.stdout, "an empty value did not restore the default")
 check(len(run("wake").stdout.splitlines()) > 13, "the default did not come back")
@@ -641,8 +642,26 @@ check("#302 " in r.stdout and "1 memory." in r.stdout, "mod did not list its mem
 check(run("note", "[PIN] sneaky", store=d6).returncode == 1, "a tag typed in the text was accepted")
 check(run("note", "x", "--mod", "a b", store=d6).returncode == 1, "a two-word module was accepted")
 check(run("note", "a", "b", store=d6).returncode == 1, "two texts were accepted")
+# ---- tiers: hot (pins), warm (used lately), cold (summarized)
+run("recall", "routine work item 5$", store=d6)
+run("recall", "routine", store=d6)          # broad: must warm nothing
+hdb = cli.heat(d6)
+check(hdb.execute("SELECT uses FROM heat WHERE id = 5").fetchone() == (1,), "a focused recall did not warm its memory")
+check(hdb.execute("SELECT COUNT(*) FROM heat WHERE id < 300 AND id != 5").fetchone()[0] == 0, "a broad recall warmed memories")
+hdb.execute("INSERT INTO heat VALUES (7, 99, '2000-01-01')")   # used long ago
+hdb.commit()
+out = run("wake", store=d6).stdout
+head = out.split("Timeline:")[0]
+check("Warm" in head and "#5 " in head, "a recently used memory is not warm in wake")
+check("#7 " not in head, "a memory used long ago is still warm")
+check(head.index("Hot") < head.index("Warm"), "warm came before hot")
+body = [l for l in out.splitlines() if l.startswith("#")]
+check(len(body) <= WAKE_LINES, "warm grew wake past its budget: %d" % len(body))
+run("zoom", "4-5", store=d6)
+check(hdb.execute("SELECT uses FROM heat WHERE id = 5").fetchone() == (2,), "zoom to a raw memory did not warm it")
 os.remove(os.path.join(d6, "index.db"))   # the index is a cache: losing it loses nothing
 check("#302 " in run("search", "token", store=d6).stdout, "the index did not rebuild from the log")
+check("#5 " in run("wake", store=d6).stdout.split("Timeline:")[0], "rebuilding the index cooled warm memories")
 r = run("wake", "1", "300", store=d6)
 check("never deploy" not in r.stdout, "wake as of T showed a pin noted after T")
 shutil.rmtree(d6)
