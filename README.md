@@ -2,7 +2,7 @@
 
 Permanent memory for AI agents. A one-page prompt, a script, plug and play.
 
-This fork (`feat/sharp-memory`) adds three things to
+This fork (`feat/v2-format`) adds three things to
 [VictorTaelin/OptMem](https://github.com/VictorTaelin/OptMem), with the same
 log format: pinned memories that never blur, per-project modules, ranked
 keyword search, and hot/warm/cold tiers in wake. See
@@ -14,7 +14,7 @@ keyword search, and hot/warm/cold tiers in wake. See
 ## Install
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/suraj-nova/OptMem/feat/sharp-memory/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/suraj-nova/OptMem/feat/v2-format/install.sh | sh
 ```
 
 It prints a `## Memory` block. Paste that at the top of your agent's
