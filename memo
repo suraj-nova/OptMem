@@ -13,6 +13,7 @@
   {memo} forget <lo>-<hi> drop a bad summary; nap rebuilds it.
   {memo} config [NAME=N]  show this memory's sizes, or change one.
   {memo} import <file>    bulk-load dated memories (bootstrap only).
+  {memo} migrate <dir>    copy a v1 memory into <dir> in the v2 format.
 
 Wake shows three tiers: hot (pins), warm (memories search, recall, mod or
 zoom returned in a focused lookup lately), cold (the rest, summarized).
@@ -83,6 +84,12 @@ RAW_MAX = 16  # blocks up to this many memories compress from the raw log
 # memory i lives at i*LOG_REC of LOG.txt, and block [k*s,(k+1)*s) lives at
 # k*TREE_REC of TREE/<s>. Padding costs ~2x on disk and buys O(1) everywhere.
 LOG_REC = 320
+# The v2 log keeps tags out of the text, in fixed-width header fields:
+#   #<id> <YYYY-MM-DDTHH:MMZ>|<module:24>|<tag:8>|<text>
+# so a tag costs none of the text's bytes, and a memory knows its minute.
+# A store is v1 or v2 as a whole; its first record's size says which.
+LOG_REC1, LOG_REC2 = 320, 352
+MOD_W, TAG_W, STAMP_W = 24, 8, 17
 TREE_REC = 288
 
 
@@ -200,9 +207,27 @@ def overrides(d):
     return out
 
 
+def log_format(d):
+    """The record size of this store's log: v1 or v2. An empty log is v2, so
+    every new memory starts in the current format."""
+    try:
+        with open(log_path(d), "rb") as f:
+            n = len(f.readline())
+    except FileNotFoundError:
+        n = 0
+    if n in (0, LOG_REC2):
+        return LOG_REC2
+    if n == LOG_REC1:
+        return LOG_REC1
+    die("%s: first record is %d bytes, neither v1 (%d) nor v2 (%d)."
+        % (pretty(log_path(d)), n, LOG_REC1, LOG_REC2))
+
+
 def config(d):
     """Apply this memory's overrides. A knob it does not set keeps the tool's
     default, so updating the tool still changes how it behaves."""
+    global LOG_REC
+    LOG_REC = log_format(d)
     for k, v in overrides(d).items():
         globals()[k] = v  # a knob's name IS the name of the global it sets
 
@@ -251,18 +276,37 @@ def repair(path, rec):
             f.truncate(n - n % rec)
 
 
-def parse(line):
+def parse(line, rec=None):
+    """(id, date, text) of one record. A v2 record's tags are folded back into
+    the text as v1 prefixes, so every reader sees one shape. Its date is the
+    stamp, or the bare day when the minute is unknown (migrated, imported)."""
     head, _, rest = line.partition(" ")
+    if (rec or LOG_REC) == LOG_REC2:
+        stamp, mod, tag, text = rest.split("|", 3)
+        return (int(head[1:]), stamp.strip(),
+                compose(text, tag.strip() or None, mod.strip() or None))
     date, _, text = rest.partition(" ")
     return int(head[1:]), date, text
 
 
-def records(buf):
+def record(i, date, text, rec=None):
+    """One log line, unpadded, in the format of `rec`. `text` carries any tags
+    as prefixes; v2 moves them into the header."""
+    if (rec or LOG_REC) == LOG_REC2:
+        tag, mod = meta(text)
+        body = text[META.match(text).end():]
+        return "#%d %s|%s|%s|%s" % (i, date.ljust(STAMP_W), (mod or "").ljust(MOD_W),
+                                    (tag or "").ljust(TAG_W), body)
+    return "#%d %s %s" % (i, date[:10], text)
+
+
+def records(buf, rec=None):
     """Decode a run of log records. They are sliced as BYTES and decoded one
     by one -- slicing decoded text would shift every boundary after the first
     multi-byte character."""
-    return [parse(buf[i * LOG_REC:(i + 1) * LOG_REC].decode().rstrip())
-            for i in range(len(buf) // LOG_REC)]
+    rec = rec or LOG_REC
+    return [parse(buf[i * rec:(i + 1) * rec].decode().rstrip(), rec)
+            for i in range(len(buf) // rec)]
 
 
 def log_slice(d, lo, hi):
@@ -355,7 +399,7 @@ def log_append(d, items):
         base = log_len(d)
         with open(log_path(d), "ab") as f:
             for k, (date, text) in enumerate(items):
-                f.write(pad("#%d %s %s" % (base + k, date, text), LOG_REC))
+                f.write(pad(record(base + k, date, text), LOG_REC))
             f.flush()
             os.fsync(f.fileno())
         return base
@@ -822,16 +866,21 @@ def cmd_note(d, args):
             tag = a[2:].upper()
         elif a == "--mod" and args and mod is None:
             mod = args.pop(0)
-            if not re.fullmatch(r"[\w.-]+", mod):
-                die("--mod %s: a module is one word of letters, digits, _ . -" % mod)
+            if not re.fullmatch(r"[\w.-]{1,%d}" % MOD_W, mod):
+                die("--mod %s: a module is one word of at most %d letters, "
+                    "digits, _ . -" % (mod, MOD_W))
         else:
             words.append(a)
     if len(words) != 1:
         die(usage)
     if meta(words[0].strip()) != (None, None):
         die("Write tags with --pin, --decision and --mod, not in the text.")
-    text = check(compose(words[0].strip(), tag, mod))
-    i = log_append(d, [(datetime.date.today().isoformat(), text)])
+    body = check(words[0])
+    text = compose(body, tag, mod)
+    if LOG_REC == LOG_REC1:
+        check(text)  # v1 stores tags inside the text, so they count
+    now = datetime.datetime.now(datetime.timezone.utc)
+    i = log_append(d, [(now.strftime("%Y-%m-%dT%H:%MZ"), text)])
     print("Saved as #%d." % i)
     nap = next_nap(d, i + 1)
     if nap:
@@ -1011,7 +1060,7 @@ def cmd_import(d, args):
     except UnicodeDecodeError:
         die("%s is not UTF-8 text. Convert it, then import again."
             % pretty(args[0]))
-    last = log_get(d, log_len(d) - 1)[1] if log_len(d) else "0000-00-00"
+    last = log_get(d, log_len(d) - 1)[1][:10] if log_len(d) else "0000-00-00"
     out = []
     for i, line in enumerate(src, 1):
         line = line.rstrip("\n")
@@ -1042,10 +1091,53 @@ def cmd_import(d, args):
         print("%s pending. Run: %s nap" % (plural(n, "compression"), ME))
 
 
+def cmd_migrate(d, args):
+    """Copy a v1 memory into a new directory in the v2 format: same ids, same
+    tree, same config. The v1 directory is only read, so it stays a backup
+    until the copy is checked."""
+    if len(args) != 1:
+        die("usage: %s migrate <new_dir>" % ME)
+    if LOG_REC != LOG_REC1:
+        die("%s is already v2." % pretty(d))
+    new = os.path.abspath(os.path.expanduser(args[0]))
+    if os.path.exists(new):
+        die("%s exists. Migrate into a new path." % pretty(new))
+    import shutil
+    lock = locked(d)  # no note may land between the copy and the check
+    try:
+        T = log_len(d)
+        os.makedirs(new)
+        shutil.copytree(os.path.join(d, "TREE"), os.path.join(new, "TREE"))
+        for f in ("config", "heat.db"):  # same ids, so usage carries over
+            if os.path.exists(os.path.join(d, f)):
+                shutil.copy2(os.path.join(d, f), new)
+        with open(log_path(new), "wb") as out:
+            for e in log_scan(d):
+                if len(meta(e[2])[1] or "") > MOD_W:
+                    shutil.rmtree(new)
+                    die("#%d: module longer than %d bytes." % (e[0], MOD_W))
+                out.write(pad(record(*e, rec=LOG_REC2), LOG_REC2))
+            out.flush()
+            os.fsync(out.fileno())
+        with open(log_path(new), "rb") as f:
+            got = iter(records(f.read(), LOG_REC2))
+        for a in log_scan(d):  # every memory must read back identically
+            b = next(got, None)
+            if b is None or (a[0], a[2]) != (b[0], b[2]) or a[1] != b[1][:10]:
+                shutil.rmtree(new)
+                die("#%d did not survive the copy; nothing changed." % a[0])
+    finally:
+        lock.close()
+    print("Migrated %s to %s, each one read back and matched."
+          % (plural(T, "memory"), pretty(new)))
+    print("Check it: MEMORY_DIR=%s %s wake" % (pretty(new), ME))
+    print("Then swap the directories; keep %s until you are sure." % pretty(d))
+
+
 COMMANDS = {"init": cmd_init, "wake": cmd_wake, "note": cmd_note,
             "nap": cmd_nap, "recall": cmd_recall, "zoom": cmd_zoom,
             "forget": cmd_forget, "config": cmd_config, "import": cmd_import,
-            "search": cmd_search, "mod": cmd_mod}
+            "search": cmd_search, "mod": cmd_mod, "migrate": cmd_migrate}
 
 
 def main():

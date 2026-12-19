@@ -287,7 +287,7 @@ check(run("wake", str(len(parts) + 1)).returncode == 1, "a nonexistent part shou
 logsz = os.path.getsize(os.path.join(d, "LOG.txt"))
 run("note", "one more thing happened today")
 check(os.path.getsize(os.path.join(d, "LOG.txt")) > logsz, "note did not append")
-check(logsz % 320 == 0, "LOG.txt is not a whole number of records")
+check(logsz % 352 == 0, "LOG.txt is not a whole number of records")
 for f in os.listdir(os.path.join(d, "TREE")):
     check(os.path.getsize(os.path.join(d, "TREE", f)) % 288 == 0,
           "TREE/%s is not a whole number of records" % f)
@@ -422,7 +422,7 @@ check(run("wake").returncode == 0, "wake refuses at the very end")
 
 # a part is rendered as of T, so a note landing mid-wake cannot shift a
 # boundary and silently drop a line
-T0 = os.path.getsize(os.path.join(d, "LOG.txt")) // 320
+T0 = os.path.getsize(os.path.join(d, "LOG.txt")) // 352
 before = run("wake", "1", str(T0))
 check(before.returncode == 0, "as-of-T wake failed: " + before.stdout + before.stderr)
 run("note", "a note that lands between two wake calls")
@@ -463,7 +463,7 @@ procs = [subprocess.Popen(memo + ["note", "parallel note %d" % i], env=env2,
 for p in procs:
     p.wait()
 with open(os.path.join(d2, "LOG.txt"), "rb") as f:
-    recs = [f.read(320) for _ in range(P)]
+    recs = [f.read(352) for _ in range(P)]
 ids = [r.decode().split()[0] for r in recs if r.strip()]
 check(len(ids) == P, "%d of %d parallel notes survived" % (len(ids), P))
 check(len(set(ids)) == P, "parallel notes collided on an id: %s" % sorted(ids))
@@ -477,7 +477,7 @@ with open(os.path.join(d2, "LOG.txt"), "ab") as f:
 r = run("note", "the memory right after a torn write", store=d2)
 check(r.returncode == 0, "note failed after a torn write: " + r.stderr)
 sz = os.path.getsize(os.path.join(d2, "LOG.txt"))
-check(sz % 320 == 0, "LOG.txt left misaligned after a torn write: %d" % sz)
+check(sz % 352 == 0, "LOG.txt left misaligned after a torn write: %d" % sz)
 check("Saved as #%d" % P in r.stdout, "torn record was counted as a memory")
 r = run("recall", "right after a torn write", store=d2)
 check("#%d " % P in r.stdout, "the memory after a torn write reads wrong")
@@ -665,6 +665,42 @@ check("#5 " in run("wake", store=d6).stdout.split("Timeline:")[0], "rebuilding t
 r = run("wake", "1", "300", store=d6)
 check("never deploy" not in r.stdout, "wake as of T showed a pin noted after T")
 shutil.rmtree(d6)
+
+# ---- v2 log format and migrate from v1 -----------------------------
+d7 = tempfile.mkdtemp(prefix="optmem-test-")
+v1 = os.path.join(d7, "v1")
+os.makedirs(os.path.join(v1, "TREE"))
+with open(os.path.join(v1, "LOG.txt"), "wb") as f:   # a v1 store, written raw
+    for i in range(5000):
+        tag = ("[PIN] " if i % 997 == 0 else "") + ("[@repo%d] " % (i % 3) if i % 7 == 0 else "")
+        f.write(cli.pad(cli.record(i, "2024-%02d-%02d" % (1 + i // 500, 1 + i % 28),
+                                   tag + "memory %d, café and | pipes" % i, rec=320), 320))
+r = run("nap", store=v1)
+while nap_id(r.stdout):
+    r = run("nap", nap_id(r.stdout), "summary of " + nap_id(r.stdout), store=v1)
+check(cli.LOG_REC == 320, "a v1 store was not read as v1")
+probe = [("wake",), ("wake", "2"), ("recall", "memory 4321,"), ("search", "4321"),
+         ("mod", "repo1"), ("zoom", "0-1")]
+before = [run(*c, store=v1).stdout for c in probe]
+os.remove(os.path.join(v1, "heat.db"))   # the probes' own lookups warmed memories
+v2 = os.path.join(d7, "v2")
+r = run("migrate", v2, store=v1)
+check(r.returncode == 0 and "5000 memories" in r.stdout, "migrate failed: " + r.stdout + r.stderr)
+check(os.path.getsize(os.path.join(v2, "LOG.txt")) == 5000 * 352, "v2 log is not 5000 records of 352 bytes")
+after = [run(*c, store=v2).stdout for c in probe]
+for c, x, y in zip(probe, before, after):
+    check(x == y, "%s differs after migrate" % (c,))
+check(run("migrate", v2, store=v1).returncode == 1, "migrate overwrote an existing directory")
+check(run("migrate", os.path.join(d7, "v3"), store=v2).returncode == 1, "migrate ran on a v2 store")
+long = "x" * 280
+check(run("note", long, "--decision", "--mod", "bewell_react_native_app", store=v2).returncode == 0,
+      "v2 counted tags against the text limit")
+check(run("note", "y", "--mod", "m" * 25, store=v2).returncode == 1, "a 25-byte module was accepted")
+r = run("recall", "^#5000 ", store=v2)
+check(re.match(r"#5000 \d{4}-\d\d-\d\dT\d\d:\d\dZ \[DECISION\] \[@bewell_react_native_app\] x{280}$",
+               r.stdout.splitlines()[0]) is not None, "v2 note lost its minute or tags: " + r.stdout[:120])
+check(run("import", os.devnull, store=v2).returncode == 1, "import of nothing succeeded")
+shutil.rmtree(d7)
 
 shutil.rmtree(d2)
 shutil.rmtree(d)

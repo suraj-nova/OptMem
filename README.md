@@ -2,12 +2,12 @@
 
 Permanent memory for AI agents. A one-page prompt, a script, plug and play.
 
-This fork (`feat/sharp-memory`) adds four things to
+This fork (`feat/sharp-memory`) adds these to
 [VictorTaelin/OptMem](https://github.com/VictorTaelin/OptMem), with the same
-log format: pinned memories that never blur, per-project modules, ranked
+v2 log format: pinned memories that never blur, per-project modules, ranked
 keyword search, and hot/warm/cold tiers in wake. See
-[Pins, modules, ranked search](#pins-modules-ranked-search) and
-[Hot, warm, cold](#hot-warm-cold).
+[Pins, modules, ranked search](#pins-modules-ranked-search),
+[Hot, warm, cold](#hot-warm-cold) and [Log format v2](#log-format-v2).
 
 ![how OptMem works](anim/optmem.gif)
 
@@ -37,6 +37,7 @@ The tool lands at `~/.optmem/memo`; put `~/.optmem` on `PATH` to type `memo`.
 | `memo mod <name>` | every memory noted with `--mod <name>` |
 | `memo zoom <lo>-<hi>` | open a tree node into its two halves |
 | `memo forget <lo>-<hi>` | drop a bad summary; the next nap rebuilds it |
+| `memo migrate <dir>` | copy a v1 memory into `<dir>` in the v2 format |
 
 Merges arrive one at a time, in the output of `note`. Nothing ever runs in the
 background.
@@ -68,7 +69,7 @@ a storage budget: change it whenever, in either direction, and nothing is
 recomputed.
 
 Records are fixed width, so position *is* identity and every lookup is one
-seek. At a million memories (608 MB), `wake` takes 0.03s.
+seek. At a million memories (640 MB), `wake` takes 0.03s.
 
 Set `$MEMORY_DIR` to keep `memory/` elsewhere — a synced folder, a git repo.
 
@@ -201,3 +202,30 @@ covers the whole past.
 
 Usage counts live in `heat.db`, apart from `index.db`, so rebuilding the
 index keeps them. Delete `heat.db` and every memory is cold again.
+
+## Log format v2
+
+Each memory is one fixed-width record of 352 bytes, tags in their own fields:
+
+```
+#<id> <YYYY-MM-DDTHH:MMZ>|<module:24>|<tag:8>|<text>
+```
+
+- Tags no longer use the text's 280 bytes: `--decision --mod <24-byte name>`
+  still leaves the full 280 for the memory itself.
+- New memories record the minute (UTC). Migrated and imported ones keep only
+  the day.
+- Output is unchanged: wake, recall, search and zoom still print tags as
+  `[PIN] [@mod] text`.
+
+A store is v1 or v2 as a whole, read from its first record's size. New
+stores start as v2; v1 stores keep working as they are. To convert one:
+
+```sh
+memo migrate ~/.optmem/memory-v2          # copies; every record is read back and compared
+MEMORY_DIR=~/.optmem/memory-v2 memo wake  # check it
+mv ~/.optmem/memory ~/.optmem/memory-v1 && mv ~/.optmem/memory-v2 ~/.optmem/memory
+```
+
+`migrate` only reads the v1 store, so it stays a backup until you delete it.
+`TREE/`, `config` and `heat.db` are copied as they are: ids do not change.
