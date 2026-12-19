@@ -702,6 +702,74 @@ check(re.match(r"#5000 \d{4}-\d\d-\d\dT\d\d:\d\dZ \[DECISION\] \[@bewell_react_n
 check(run("import", os.devnull, store=v2).returncode == 1, "import of nothing succeeded")
 shutil.rmtree(d7)
 
+# ---- wiki: stale only when a signature changes -------------------------
+sig = cli.py_signatures
+base = "import x\nA = 1\nclass C(B):\n    n: int = 0\n    def f(self, a):\n        return a\ndef g(): pass\n"
+check(sig(base) == sig(base.replace("return a", "return a + 1")), "a body edit changed the signature hash")
+check(sig(base) == sig("# note\n" + base), "a comment changed the signature hash")
+for a, b, what in [("def f(self, a)", "def f(self, a, b)", "a parameter"),
+                   ("class C(B)", "class C(D)", "a base class"),
+                   ("A = 1", "A2 = 1", "a module variable"),
+                   ("n: int", "n: str", "a class variable"),
+                   ("def g(): pass\n", "", "a removed function")]:
+    check(sig(base) != sig(base.replace(a, b)), "%s change was not seen" % what)
+js = "export const a = (x) => x\nexport function b(y) {\n  if (y) { return 1 }\n}\nclass K {\n  m(z) { return z }\n}\n"
+check(cli.js_signatures(js) == cli.js_signatures(js.replace("return 1", "return 2")), "a JS body edit counted")
+check(cli.js_signatures(js) != cli.js_signatures(js.replace("b(y)", "b(y, w)")), "a JS parameter change was missed")
+check(not any("if" in s for s in cli.js_signatures(js)), "a JS if block was read as a method")
+
+d8 = tempfile.mkdtemp()
+repo, wdir = os.path.join(d8, "repo"), os.path.join(d8, "wiki")
+os.makedirs(os.path.join(repo, "app"))
+os.makedirs(wdir)
+
+
+def commit(path, text):
+    os.makedirs(os.path.dirname(os.path.join(repo, path)), exist_ok=True)
+    with open(os.path.join(repo, path), "w") as f:
+        f.write(text)
+    git = ["git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@t"]
+    subprocess.run(git + ["add", "-A"], check=True)
+    subprocess.run(git + ["commit", "-qm", "c"], check=True)
+    subprocess.run(git + ["update-ref", "refs/remotes/origin/main", "HEAD"], check=True)
+
+
+subprocess.run(["git", "init", "-q", repo], check=True)
+commit("app/views.py", base)
+commit("app/tests/test_x.py", "def test_a(): pass\n")
+import json as _json
+with open(os.path.join(wdir, "sources.json"), "w") as f:
+    _json.dump({"app": {"repo": repo, "branch": "main",
+                        "build": "printf '| x | built |'"}}, f)
+with open(os.path.join(wdir, "app.md"), "w") as f:
+    f.write("# app\nhand text\n%s\nold map\n%s\ntail\n" % (cli.BUILD_START, cli.BUILD_END))
+
+
+def wiki(*args):
+    return subprocess.run([sys.executable, MEMO, "wiki"] + list(args), capture_output=True,
+                          text=True, env=dict(os.environ, WIKI_DIR=wdir, MEMORY_DIR=os.path.join(d8, "none")))
+
+
+check("no baseline" in wiki().stdout, "an unmarked page was not flagged")
+check(wiki("mark", "app").returncode == 0, "mark failed")
+check("fresh" in wiki().stdout, "a just-marked page was not fresh")
+commit("app/views.py", base.replace("return a", "return a * 2"))
+commit("app/tests/test_x.py", "def test_b(): pass\n")
+check("fresh" in wiki().stdout, "a body edit or a test change made the page stale")
+commit("app/views.py", base.replace("def g(): pass\n", "def g(x): pass\n"))
+check("stale: 1 file changed" in wiki().stdout, "a signature change did not make the page stale")
+r = wiki("refresh", "app")
+check("rebuilt" in r.stdout, "refresh did not rebuild: " + r.stdout + r.stderr)
+with open(os.path.join(wdir, "app.md")) as f:
+    page = f.read()
+check("| x | built |" in page and "old map" not in page and "hand text" in page and "tail" in page,
+      "refresh did not replace only the build block: " + page)
+check("fresh" in wiki().stdout, "the page was still stale after a rebuild")
+check(wiki("app", "BUILT").stdout.strip() == "| x | built |", "lookup did not return the matching line")
+check(wiki("app", "nothing-here").stdout.strip() == "No match.", "lookup of a missing word")
+check(not os.path.exists(os.path.join(d8, "none")), "wiki created a memory store")
+shutil.rmtree(d8)
+
 shutil.rmtree(d2)
 shutil.rmtree(d)
 print("\n%d passed, %d failed" % (ok, fail))

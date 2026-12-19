@@ -14,9 +14,15 @@
   {memo} config [NAME=N]  show this memory's sizes, or change one.
   {memo} import <file>    bulk-load dated memories (bootstrap only).
   {memo} migrate <dir>    copy a v1 memory into <dir> in the v2 format.
+  {memo} wiki [page words | refresh [page] | mark page [commit]]
+                          code wiki: list pages, look up lines, rebuild
+                          pages whose code signatures changed.
 
 Wake shows three tiers: hot (pins), warm (memories search, recall, mod or
 zoom returned in a focused lookup lately), cold (the rest, summarized).
+
+The wiki is only read when called; wake never touches it. It lives in
+~/.optmem/wiki, or in $WIKI_DIR if set.
 
 The memories live in ~/.optmem/memory, or in $MEMORY_DIR if set.
 See github.com/VictorTaelin/OptMem.
@@ -1134,10 +1140,205 @@ def cmd_migrate(d, args):
     print("Then swap the directories; keep %s until you are sure." % pretty(d))
 
 
+# ---------------------------------------------------------------- wiki
+
+# The wiki is a folder of Markdown pages, one per repo, apart from the
+# memories: wake never reads it. sources.json says where each page's repo
+# lives; state.json keeps, per page, a hash of every source file's
+# signatures (classes, functions, methods, module and class variables) as
+# they stood when the page was last built. A page is stale only when a
+# signature was added, changed or removed: edits inside a body do not count.
+
+WIKI_SKIP = re.compile(r"(^|/)(tests?|migrations|node_modules|dist|build)/|"
+                       r"(^|/)test_[^/]*\.py$|\.(test|spec)\.[jt]sx?$|\.d\.ts$")
+WIKI_EXT = (".py", ".ts", ".tsx", ".js", ".jsx")
+BUILD_START, BUILD_END = "<!-- memo:build -->", "<!-- /memo:build -->"
+JS_DECL = re.compile(
+    r"^\s*(?:export\s+)?(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?"
+    r"(?:function\*?|class|interface|type|enum|const|let|var)\s+[\w$]+")
+JS_METHOD = re.compile(
+    r"^\s+(?:(?:public|private|protected|static|readonly|async|get|set)\s+)*"
+    r"(?!(?:if|for|while|switch|catch|return|function|new|await)\b)[\w$]+\s*\(")
+
+
+def wiki_dir():
+    return os.path.expanduser(os.environ.get("WIKI_DIR") or "~/.optmem/wiki")
+
+
+def wiki_json(name, default):
+    import json
+    p = os.path.join(wiki_dir(), name)
+    if not os.path.exists(p):
+        return default
+    with open(p, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def py_signatures(src):
+    """One line per class, function, method and module or class variable."""
+    import ast
+    try:
+        tree = ast.parse(src)
+    except (SyntaxError, ValueError):
+        return ["unparsable"]
+    out = []
+
+    def deco(n):
+        return "".join(" @" + ast.unparse(x) for x in n.decorator_list)
+
+    def walk(body, scope):
+        for n in body:
+            if isinstance(n, ast.ClassDef):
+                bases = ", ".join(ast.unparse(b) for b in n.bases + n.keywords)
+                out.append("class %s%s(%s)%s" % (scope, n.name, bases, deco(n)))
+                walk(n.body, scope + n.name + ".")
+            elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                ret = " -> " + ast.unparse(n.returns) if n.returns else ""
+                out.append("def %s%s(%s)%s%s" % (scope, n.name, ast.unparse(n.args), ret, deco(n)))
+            elif isinstance(n, ast.Assign):
+                out.extend("var %s%s" % (scope, ast.unparse(t)) for t in n.targets)
+            elif isinstance(n, ast.AnnAssign):
+                out.append("var %s%s: %s" % (scope, ast.unparse(n.target), ast.unparse(n.annotation)))
+    walk(tree.body, "")
+    return out
+
+
+def js_signatures(src):
+    # ponytail: a line regex, not a parser; multi-line signatures count by
+    # their first line only. Swap in a real TS parser if that proves too coarse.
+    out = []
+    for line in src.splitlines():
+        if JS_DECL.match(line) or JS_METHOD.match(line):
+            sig = re.split(r"\{|=>|=(?!=)", line, maxsplit=1)[0]
+            out.append(" ".join(sig.split()))
+    return out
+
+
+def wiki_hashes(src, ref=None):
+    """Signature hash of every source file at ref (default: the page's branch)."""
+    import hashlib
+    import subprocess
+    repo = os.path.expanduser(src["repo"])
+    ref = ref or "origin/" + src["branch"]
+
+    def git(*a, **kw):
+        return subprocess.run(["git", "-C", repo] + list(a), capture_output=True,
+                              check=True, **kw).stdout
+    paths = [p for p in git("ls-tree", "-r", "--name-only", ref).decode().splitlines()
+             if p.endswith(WIKI_EXT) and not WIKI_SKIP.search(p)
+             and p.startswith(tuple(src.get("paths") or [""]))]
+    blobs = git("cat-file", "--batch", input="".join("%s:%s\n" % (ref, p) for p in paths).encode())
+    out, i = {}, 0
+    for p in paths:
+        head_end = blobs.index(b"\n", i)
+        n = int(blobs[i:head_end].split()[2])
+        text = blobs[head_end + 1:head_end + 1 + n].decode("utf-8", "replace")
+        i = head_end + 2 + n
+        sigs = py_signatures(text) if p.endswith(".py") else js_signatures(text)
+        out[p] = hashlib.sha1("\n".join(sigs).encode()).hexdigest()[:12]
+    return out
+
+
+def wiki_diff(old, new):
+    return sorted(p for p in set(old) | set(new) if old.get(p) != new.get(p))
+
+
+def wiki_fetch(src):
+    import subprocess
+    try:
+        subprocess.run(["git", "-C", os.path.expanduser(src["repo"]), "fetch", "-q",
+                        "origin", src["branch"]], timeout=60, capture_output=True)
+    except subprocess.TimeoutExpired:
+        print("  fetch timed out after 60 s; using the last fetched %s" % src["branch"])
+
+
+def cmd_wiki(args):
+    """wiki: list pages; wiki <page> <words>: matching lines;
+    wiki refresh [page]: rebuild stale pages; wiki mark <page> [commit]: page is current."""
+    import json
+    import subprocess
+    w = wiki_dir()
+    if not os.path.isdir(w):
+        die("No wiki at %s. Create the folder and its sources.json first." % pretty(w))
+    sources, state = wiki_json("sources.json", {}), wiki_json("state.json", {})
+    pages = sorted(f[:-3] for f in os.listdir(w) if f.endswith(".md"))
+
+    def save():
+        with open(os.path.join(w, "state.json"), "w", encoding="utf-8") as f:
+            json.dump(state, f, indent=1, sort_keys=True)
+
+    def page_path(name):
+        if name not in pages:
+            die("No page %s. Pages: %s" % (name, ", ".join(pages)))
+        return os.path.join(w, name + ".md")
+
+    if not args:
+        for name in pages:
+            src = sources.get(name)
+            if not src:
+                print("%-26s no source (hand-written)" % name)
+            elif name not in state:
+                print("%-26s no baseline: run %s wiki mark %s" % (name, ME, name))
+            else:
+                changed = wiki_diff(state[name], wiki_hashes(src))
+                print("%-26s %s" % (name, "stale: %s changed" % plural(len(changed), "file")
+                                    if changed else "fresh"))
+        return
+    if args[0] == "mark":
+        if len(args) not in (2, 3) or args[1] not in sources:
+            die("usage: %s wiki mark <page with a source> [commit the page describes]" % ME)
+        state[args[1]] = wiki_hashes(sources[args[1]], args[2] if len(args) == 3 else None)
+        save()
+        print("%s marked current (%s)." % (args[1], plural(len(state[args[1]]), "file")))
+        return
+    if args[0] == "refresh":
+        for name in args[1:] or [n for n in pages if n in sources]:
+            src = sources.get(name) or die("%s has no source to refresh from." % name)
+            wiki_fetch(src)
+            new = wiki_hashes(src)
+            changed = wiki_diff(state.get(name, {}), new)
+            if name in state and not changed:
+                print("%s: fresh." % name)
+                continue
+            if not src.get("build"):
+                print("%s: %s changed, no build command; update the page by hand, then "
+                      "run %s wiki mark %s:" % (name, plural(len(changed), "file"), ME, name))
+                print("\n".join("  " + p for p in changed[:30]))
+                continue
+            built = subprocess.run(src["build"], shell=True, capture_output=True, text=True,
+                                   cwd=os.path.expanduser(src["repo"]))
+            if built.returncode or not built.stdout.strip():
+                print("%s: build failed, page unchanged:\n%s" % (name, built.stderr[-800:]))
+                continue
+            p = page_path(name)
+            with open(p, encoding="utf-8") as f:
+                text = f.read()
+            a, b = text.find(BUILD_START), text.find(BUILD_END)
+            if a < 0 or b < a:
+                print("%s: no %s ... %s block in the page; nothing replaced." % (name, BUILD_START, BUILD_END))
+                continue
+            text = text[:a + len(BUILD_START)] + "\n" + built.stdout.strip() + "\n" + text[b:]
+            with open(p, "w", encoding="utf-8") as f:
+                f.write(text)
+            state[name] = new
+            save()
+            print("%s: rebuilt (%s changed)." % (name, plural(len(changed), "file")))
+        return
+    words = [x.lower() for x in args[1:]]
+    if not words:
+        die("usage: %s wiki <page> <words>" % ME)
+    with open(page_path(args[0]), encoding="utf-8") as f:
+        hits = [l.rstrip() for l in f if all(x in l.lower() for x in words)]
+    print("\n".join(hits[:40]) if hits else "No match.")
+    if len(hits) > 40:
+        print("First 40 of %d lines. Add words to narrow." % len(hits))
+
+
 COMMANDS = {"init": cmd_init, "wake": cmd_wake, "note": cmd_note,
             "nap": cmd_nap, "recall": cmd_recall, "zoom": cmd_zoom,
             "forget": cmd_forget, "config": cmd_config, "import": cmd_import,
-            "search": cmd_search, "mod": cmd_mod, "migrate": cmd_migrate}
+            "search": cmd_search, "mod": cmd_mod, "migrate": cmd_migrate,
+            "wiki": None}
 
 
 def main():
@@ -1156,6 +1357,9 @@ def main():
         # typo in MEMORY_DIR is an error instead of a second, empty identity.
         if cmd == "init":
             cmd_init(memory_dir(), sys.argv[2:])
+            return
+        if cmd == "wiki":  # the wiki needs no memory store
+            cmd_wiki(sys.argv[2:])
             return
         d = store()
         config(d)
