@@ -10,6 +10,7 @@ import io
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -664,6 +665,53 @@ check("#302 " in run("search", "token", store=d6).stdout, "the index did not reb
 check("#5 " in run("wake", store=d6).stdout.split("Timeline:")[0], "rebuilding the index cooled warm memories")
 r = run("wake", "1", "300", store=d6)
 check("never deploy" not in r.stdout, "wake as of T showed a pin noted after T")
+def hot_of(out):
+    """The hot section of a wake output: from its header to the next section."""
+    return re.split(r"Warm, used|Timeline:", out.split("Hot, pinned", 1)[1])[0]
+
+
+# unpin drops the tag and keeps the text: the log keeps its size, wake no
+# longer shows it hot, the index forgets the tag, and search still finds it.
+log6 = os.path.join(d6, "LOG.txt")
+size6 = os.path.getsize(log6)
+r = run("unpin", "#300", store=d6)
+check(r.returncode == 0 and "Unpinned #300." in r.stdout, "unpin #300 failed: " + r.stdout + r.stderr)
+check(os.path.getsize(log6) == size6, "unpin changed the size of the log")
+hot = hot_of(run("wake", store=d6).stdout)
+check("never deploy" not in hot, "an unpinned memory is still hot")
+check("[DECISION] [@db]" in hot, "unpin dropped another pin")
+db6 = sqlite3.connect(os.path.join(d6, "index.db"))
+row = db6.execute("SELECT tag FROM mem WHERE id = 300").fetchone()
+db6.close()
+check(row == (None,), "the index still tags #300: %r" % (row,))
+r = run("recall", "deploy on friday", store=d6)
+check("#300 " in r.stdout and "[PIN]" not in r.stdout, "recall still shows #300 as a pin: " + r.stdout)
+check("#300 " in run("search", "friday", store=d6).stdout, "search lost #300 after unpin")
+# a refused unpin exits 1 and leaves the log alone
+log_bytes = open(log6, "rb").read()
+for args in (("0",), ("#300",), ("99999",), ("abc",), ()):
+    check(run("unpin", *args, store=d6).returncode == 1, "unpin %s was accepted" % (args,))
+check(open(log6, "rb").read() == log_bytes, "a refused unpin changed the log")
+# edit swaps a pin for a new memory: refused input changes nothing
+log_bytes = open(log6, "rb").read()
+for text in ("", "two\nlines", "[PIN] x", "x" * 281):
+    check(run("edit", "301", text, store=d6).returncode == 1, "edit accepted %r" % text[:12])
+check(open(log6, "rb").read() == log_bytes, "a refused edit changed the log")
+check("[DECISION] [@db] chose sqlite over postgres" in hot_of(run("wake", store=d6).stdout),
+      "a refused edit took #301 out of hot")
+r = run("edit", "301", "chose sqlite: one file", store=d6)
+check(r.returncode == 0 and "Saved as #343, replacing #301." in r.stdout, "edit failed: " + r.stdout + r.stderr)
+r = run("nap", store=d6)
+while nap_id(r.stdout):
+    r = run("nap", nap_id(r.stdout), "summary", store=d6)
+hot = hot_of(run("wake", store=d6).stdout)
+check("[DECISION] [@db] chose sqlite: one file" in hot, "the edit did not put the new memory in hot")
+check("over postgres" not in hot, "the replaced pin is still hot")
+mod_out = run("mod", "db", store=d6).stdout
+lines301 = [l for l in mod_out.splitlines() if l.startswith("#301 ")]
+check("#343 " in mod_out and len(lines301) == 1, "mod db does not list both: " + mod_out)
+check("[DECISION]" not in lines301[0] and "over postgres" in lines301[0],
+      "the replaced memory kept its tag: " + mod_out)
 shutil.rmtree(d6)
 
 # ---- v2 log format and migrate from v1 -----------------------------
@@ -692,6 +740,12 @@ for c, x, y in zip(probe, before, after):
     check(x == y, "%s differs after migrate" % (c,))
 check(run("migrate", v2, store=v1).returncode == 1, "migrate overwrote an existing directory")
 check(run("migrate", os.path.join(d7, "v3"), store=v2).returncode == 1, "migrate ran on a v2 store")
+# unpin on the v1 store: the tag goes and the record keeps its 320 bytes
+r = run("unpin", "0", store=v1)
+check(r.returncode == 0, "unpin failed on a v1 store: " + r.stdout + r.stderr)
+r = run("recall", "^#0 ", store=v1)
+check("[@repo0] memory 0" in r.stdout and "[PIN]" not in r.stdout, "v1 unpin left the tag: " + r.stdout)
+check(os.path.getsize(os.path.join(v1, "LOG.txt")) == 5000 * 320, "v1 unpin changed the log size")
 long = "x" * 280
 check(run("note", long, "--decision", "--mod", "bewell_react_native_app", store=v2).returncode == 0,
       "v2 counted tags against the text limit")

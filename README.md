@@ -31,6 +31,8 @@ The tool lands at `~/.optmem/memo`; put `~/.optmem` on `PATH` to type `memo`.
 | `memo note "..."` | record one memory: one line, up to 280 bytes |
 | `memo note "..." --pin` / `--decision` | a memory wake always shows verbatim, at the top |
 | `memo note "..." --mod <name>` | tie a memory to a project or module |
+| `memo edit <id> "..."` | replace a pin: a new memory takes its place |
+| `memo unpin <id>` | drop a pin; the memory stays |
 | `memo nap` | answer the merges that came due |
 | `memo recall <regex>` | search every memory ever recorded, word for word |
 | `memo search <words>` | ranked keyword search (SQLite FTS5, BM25) |
@@ -48,7 +50,7 @@ background.
 ~/.optmem/
   memo          the tool: one file of Python 3, standard library only
   memory/
-    LOG.txt     every memory, one per line, append-only, never edited
+    LOG.txt     every memory, one per line, append-only; only unpin and edit rewrite an old record's tag
     TREE/       the summaries: a cache, rebuildable from the log alone
     index.db    SQLite cache of the log for pins, modules and search
     heat.db     which memories were looked up lately, for the warm tier
@@ -104,7 +106,8 @@ Do not register redundant memories.
 Add `--pin` to a rule or invariant that must never blur, `--decision` to a
 choice made and why: wake always shows those verbatim, at the top (hot).
 Memories you look up lately show verbatim next (warm). Add
-`--mod <name>` to tie a memory to a project or module.
+`--mod <name>` to tie a memory to a project or module. `~/.optmem/memo edit <id> "..."`
+replaces a pin; `~/.optmem/memo unpin <id>` drops one.
 
 If `~/.optmem/memo note` asks a compression: do it before your next action.
 
@@ -162,6 +165,11 @@ Warm, used in the last 14 days:
 Timeline:
 #0-31 ...
 ```
+
+`memo unpin <id>` drops a pin: the tag goes, the text stays. `memo edit <id> "..."`
+replaces a pin with a new memory that takes its place, and drops the old pin.
+The old text stays in the log, and in any summary already built over it.
+Nothing is deleted.
 
 How it works:
 

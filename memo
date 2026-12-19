@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""OptMem: a permanent, append-only memory for AI agents.
+"""OptMem: a permanent memory for AI agents. The log only grows, except that
+unpin and edit rewrite one record's tag in place.
 
   {memo} init             create this memory; print the setup block.
   {memo} wake [part [T]]  read your memory. Run first, every session.
   {memo} note "..." [--pin|--decision] [--mod X]
                           record one memory: one short line.
+  {memo} edit <id> "..."  replace a pin: a new memory takes its place.
+  {memo} unpin <id>       drop a pin; the memory stays.
   {memo} nap [id "..."]   do the pending compressions.
   {memo} recall <regex>   search every memory ever recorded.
   {memo} search <words>   ranked keyword search over every memory.
@@ -390,9 +393,10 @@ def locked(d):
 
 
 def log_append(d, items):
-    """Append memories, items = [(date, text)]. The only way LOG.txt ever
-    changes. Ids are assigned INSIDE the lock: two sessions noting at the same
-    moment must not be handed the same id. Returns the first id used."""
+    """Append memories, items = [(date, text)]. The only way LOG.txt grows;
+    rewrite is the only way it changes. Ids are assigned INSIDE the lock: two
+    sessions noting at the same moment must not be handed the same id. Returns
+    the first id used."""
     lock = locked(d)
     try:
         repair(log_path(d), LOG_REC)
@@ -403,6 +407,27 @@ def log_append(d, items):
             f.flush()
             os.fsync(f.fileno())
         return base
+    finally:
+        lock.close()
+
+
+# ponytail: in-place one-record write, not crash-atomic. If that bites,
+# write a temp copy and rename it over the log.
+def rewrite(d, i, text):
+    """Replace memory i's record in place. Only unpin and edit come here: the
+    log only grows otherwise. The index caches the log, so it goes too."""
+    lock = locked(d)
+    try:
+        try:
+            os.remove(os.path.join(d, "index.db"))
+        except FileNotFoundError:
+            pass
+        date = log_get(d, i)[1]
+        with open(log_path(d), "r+b") as f:
+            f.seek(i * LOG_REC)
+            f.write(pad(record(i, date, text), LOG_REC))
+            f.flush()
+            os.fsync(f.fileno())
     finally:
         lock.close()
 
@@ -508,11 +533,38 @@ def compose(text, tag, mod):
     return "%s%s%s" % ("[%s] " % tag if tag else "", "[@%s] " % mod if mod else "", text)
 
 
+def memory_id(d, arg):
+    """The memory `#12` or `12` names. It must exist."""
+    m = re.fullmatch(r"#?(\d+)", arg)
+    if not m:
+        die("'%s' is not a memory id, like #12." % arg)
+    i = int(m.group(1))
+    if i >= log_len(d):
+        die("No memory #%d." % i)
+    return i
+
+
+def pinned(d, i):
+    """(tag, body, mod) of memory i. It must be pinned: dies otherwise."""
+    text = log_get(d, i)[2]
+    tag, mod = meta(text)
+    if tag is None:
+        die("#%d is not pinned." % i)
+    return tag, text[META.match(text).end():], mod
+
+
+def unpin(d, i):
+    """Drop memory i's pin. The tag goes, the text stays."""
+    _, body, mod = pinned(d, i)
+    rewrite(d, i, compose(body, None, mod))
+
+
 # ---------------------------------------------------------------- index
 
 # index.db is a CACHE of the log, never a source of truth: one row per memory
-# plus an FTS5 table for ranked search. The log is append-only, so the cache
-# only ever catches up on its tail, and deleting it costs one rebuild.
+# plus an FTS5 table for ranked search. The log only grows, so the cache
+# catches up on its tail. unpin and edit rewrite a tag in place and drop the
+# cache; deleting it costs one rebuild.
 
 def index(d):
     """The index, caught up with the log. Returns (db, has_fts)."""
@@ -694,7 +746,8 @@ Do not register redundant memories.
 Add `--pin` to a rule or invariant that must never blur, `--decision` to a
 choice made and why: wake always shows those verbatim, at the top (hot).
 Memories you look up lately show verbatim next (warm). Add
-`--mod <name>` to tie a memory to a project or module.
+`--mod <name>` to tie a memory to a project or module. `{memo} edit <id> "..."`
+replaces a pin; `{memo} unpin <id>` drops one.
 
 If `{memo} note` asks a compression: do it before your next action.
 
@@ -856,6 +909,19 @@ def cmd_wake(d, args):
             print("\n" + nap)
 
 
+def note(d, body, tag, mod):
+    """Append one memory with these tags. Returns its id. Dies, and writes
+    nothing, if the text is not a memory."""
+    if meta(body.strip()) != (None, None):
+        die("Write tags with --pin, --decision and --mod, not in the text.")
+    body = check(body)
+    text = compose(body, tag, mod)
+    if LOG_REC == LOG_REC1:
+        check(text)  # v1 stores tags inside the text, so they count
+    now = datetime.datetime.now(datetime.timezone.utc)
+    return log_append(d, [(now.strftime("%Y-%m-%dT%H:%MZ"), text)])
+
+
 def cmd_note(d, args):
     usage = ("usage: %s note \"<one line, at most %d bytes>\" "
              "[--pin|--decision] [--mod <name>]" % (ME, ENTRY_CHARS))
@@ -873,16 +939,30 @@ def cmd_note(d, args):
             words.append(a)
     if len(words) != 1:
         die(usage)
-    if meta(words[0].strip()) != (None, None):
-        die("Write tags with --pin, --decision and --mod, not in the text.")
-    body = check(words[0])
-    text = compose(body, tag, mod)
-    if LOG_REC == LOG_REC1:
-        check(text)  # v1 stores tags inside the text, so they count
-    now = datetime.datetime.now(datetime.timezone.utc)
-    i = log_append(d, [(now.strftime("%Y-%m-%dT%H:%MZ"), text)])
+    i = note(d, words[0], tag, mod)
     print("Saved as #%d." % i)
     nap = next_nap(d, i + 1)
+    if nap:
+        print("\n" + nap)
+
+
+def cmd_unpin(d, args):
+    if len(args) != 1:
+        die("usage: %s unpin <id>" % ME)
+    i = memory_id(d, args[0])
+    unpin(d, i)
+    print("Unpinned #%d." % i)
+
+
+def cmd_edit(d, args):
+    if len(args) != 2:
+        die("usage: %s edit <id> \"<one line>\"" % ME)
+    i = memory_id(d, args[0])
+    tag, _, mod = pinned(d, i)  # refuses before anything is written
+    new = note(d, args[1], tag, mod)
+    unpin(d, i)
+    print("Saved as #%d, replacing #%d." % (new, i))
+    nap = next_nap(d, new + 1)
     if nap:
         print("\n" + nap)
 
@@ -1137,7 +1217,8 @@ def cmd_migrate(d, args):
 COMMANDS = {"init": cmd_init, "wake": cmd_wake, "note": cmd_note,
             "nap": cmd_nap, "recall": cmd_recall, "zoom": cmd_zoom,
             "forget": cmd_forget, "config": cmd_config, "import": cmd_import,
-            "search": cmd_search, "mod": cmd_mod, "migrate": cmd_migrate}
+            "search": cmd_search, "mod": cmd_mod, "migrate": cmd_migrate,
+            "unpin": cmd_unpin, "edit": cmd_edit}
 
 
 def main():
