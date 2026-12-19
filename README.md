@@ -168,3 +168,15 @@ How it works:
 Upgrading from upstream: run the install line above. Existing memories are
 kept and indexed on the first command; they carry no tags, so pin what
 matters again with `--pin`.
+
+## Hot, warm, cold
+
+Not on this branch. Branch
+[`feat/v2-format`](https://github.com/suraj-nova/OptMem/tree/feat/v2-format#hot-warm-cold)
+adds tiers to wake: hot (pins, always verbatim), warm (memories a focused
+lookup returned in the last `WARM_DAYS` days, verbatim), cold (the rest,
+summarized). Install it with:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/suraj-nova/OptMem/feat/v2-format/memo -o ~/.optmem/memo
+```
